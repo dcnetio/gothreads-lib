@@ -643,7 +643,10 @@ func TestDiskUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, _ := d.DiskUsage()
+	s, err := ds.DiskUsage(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if s == 0 {
 		t.Error("expected some size")
 	}
@@ -965,7 +968,9 @@ func TestClosedError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := NewDatastore(path, nil)
+	opts := DefaultOptions
+	opts.GcInterval = time.Millisecond
+	d, err := NewDatastore(path, &opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1035,7 +1040,7 @@ func TestClosedError(t *testing.T) {
 		t.Error(errMsg, err)
 	}
 
-	_, err = d.DiskUsage()
+	_, err = d.DiskUsage(context.Background())
 	if !errors.Is(err, ErrClosed) {
 		t.Error(errMsg, err)
 	}
@@ -1050,7 +1055,6 @@ func TestClosedError(t *testing.T) {
 		t.Error(errMsg, err)
 	}
 
-	d.gcInterval = time.Millisecond
 	d.periodicGC()
 
 	err = tx.Put(ctx, key, nil)

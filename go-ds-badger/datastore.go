@@ -10,11 +10,14 @@ import (
 	"time"
 
 	"github.com/dcnetio/badger"
+	protocol "github.com/dcnetio/badger-rpc-protocol"
+	pb "github.com/dcnetio/badger-rpc-protocol/gen/go/badgerrpc/v1"
 	dsextensions "github.com/dcnetio/gothreads-lib/go-datastore-extensions"
 	ds "github.com/ipfs/go-datastore"
 	dsq "github.com/ipfs/go-datastore/query"
 	logger "github.com/ipfs/go-log/v2"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 )
 
 var log = logger.Logger("badger")
@@ -22,7 +25,8 @@ var log = logger.Logger("badger")
 var ErrClosed = errors.New("datastore closed")
 
 type Datastore struct {
-	DB *badger.DB
+	DB     *badger.DB
+	remote *remoteClient
 
 	closeLk   sync.RWMutex
 	closed    bool
@@ -39,15 +43,27 @@ type Datastore struct {
 // Implements the datastore.Batch interface, enabling batching support for
 // the badger Datastore.
 type batch struct {
-	ds         *Datastore
-	writeBatch *badger.WriteBatch
+	ds                *Datastore
+	writeBatch        *badger.WriteBatch
+	mu                sync.Mutex
+	operations        []*pb.BatchOperation
+	operationID       string
+	operationSequence uint64
+	commitSent        bool
+	cancelSent        bool
+	closed            bool
 }
 
 // Implements the datastore.Txn interface, enabling transaction support for
 // the badger Datastore.
 type txn struct {
-	ds  *Datastore
-	txn *badger.Txn
+	ds                *Datastore
+	txn               *badger.Txn
+	remoteID          string
+	commitOperationID string
+	mu                sync.Mutex
+	commitSent        bool
+	closed            bool
 
 	// Whether this transaction has been implicitly created as a result of a direct Datastore
 	// method invocation.
@@ -93,6 +109,7 @@ var _ ds.Datastore = (*Datastore)(nil)
 var _ ds.TxnDatastore = (*Datastore)(nil)
 var _ ds.TTLDatastore = (*Datastore)(nil)
 var _ ds.GCDatastore = (*Datastore)(nil)
+var _ ds.PersistentDatastore = (*Datastore)(nil)
 var _ ds.Batching = (*Datastore)(nil)
 var _ dsextensions.DatastoreExtensions = (*Datastore)(nil)
 var _ dsextensions.TxnExt = (*txn)(nil)
@@ -101,6 +118,16 @@ var _ dsextensions.TxnExt = (*txn)(nil)
 //
 // DO NOT set the Dir and/or ValuePath fields of opt, they will be set for you.
 func NewDatastore(path string, options *Options) (*Datastore, error) {
+	if remote, matched, err := newConfiguredRemote(path, options); matched {
+		if err != nil {
+			return nil, err
+		}
+		return &Datastore{
+			remote:     remote,
+			closing:    make(chan struct{}),
+			syncWrites: options != nil && options.SyncWrites,
+		}, nil
+	}
 	// Copy the options because we modify them.
 	var opt badger.Options
 	var gcDiscardRatio float64
@@ -188,34 +215,59 @@ func (d *Datastore) periodicGC() {
 // NewTransaction starts a new transaction. The resulting transaction object
 // can be mutated without incurring changes to the underlying Datastore until
 // the transaction is Committed.
-func (d *Datastore) NewTransaction(_ context.Context, readOnly bool) (ds.Txn, error) {
-	return d.newTransaction(readOnly)
+func (d *Datastore) NewTransaction(ctx context.Context, readOnly bool) (ds.Txn, error) {
+	return d.newTransaction(ctx, readOnly)
 }
 
 // NewTransactionExtended starts a new transaction with dsextensions capabilities. The resulting transaction object
 // can be mutated without incurring changes to the underlying Datastore until
 // the transaction is Committed.
 func (d *Datastore) NewTransactionExtended(ctx context.Context, readOnly bool) (dsextensions.TxnExt, error) {
-	return d.newTransaction(readOnly)
+	return d.newTransaction(ctx, readOnly)
 }
 
-func (d *Datastore) newTransaction(readOnly bool) (dsextensions.TxnExt, error) {
+func (d *Datastore) newTransaction(ctx context.Context, readOnly bool) (dsextensions.TxnExt, error) {
+	if d.remote != nil {
+		d.closeLk.RLock()
+		defer d.closeLk.RUnlock()
+		if d.closed {
+			return nil, ErrClosed
+		}
+		transactionID, err := d.remote.beginTransaction(ctx, readOnly)
+		if err != nil {
+			return nil, err
+		}
+		operationID, err := randomRemoteID()
+		if err != nil {
+			_ = d.remote.discardTransaction(ctx, transactionID)
+			return nil, err
+		}
+		transaction := &txn{ds: d, remoteID: transactionID, commitOperationID: operationID}
+		runtime.SetFinalizer(transaction, func(abandoned *txn) {
+			abandoned.discardRemote(context.Background())
+			log.Error("remote transaction not committed or discarded")
+		})
+		return transaction, nil
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
 		return nil, ErrClosed
 	}
 
-	return &txn{d, d.DB.NewTransaction(!readOnly), false}, nil
+	return &txn{ds: d, txn: d.DB.NewTransaction(!readOnly)}, nil
 }
 
 // newImplicitTransaction creates a transaction marked as 'implicit'.
 // Implicit transactions are created by Datastore methods performing single operations.
 func (d *Datastore) newImplicitTransaction(readOnly bool) *txn {
-	return &txn{d, d.DB.NewTransaction(!readOnly), true}
+	return &txn{ds: d, txn: d.DB.NewTransaction(!readOnly), implicit: true}
 }
 
-func (d *Datastore) Put(_ context.Context, key ds.Key, value []byte) error {
+func (d *Datastore) Put(ctx context.Context, key ds.Key, value []byte) error {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error { return remote.put(ctx, key.Bytes(), value) })
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -232,7 +284,10 @@ func (d *Datastore) Put(_ context.Context, key ds.Key, value []byte) error {
 	return txn.commit()
 }
 
-func (d *Datastore) Sync(_ context.Context, prefix ds.Key) error {
+func (d *Datastore) Sync(ctx context.Context, prefix ds.Key) error {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error { return remote.sync(ctx) })
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -247,7 +302,10 @@ func (d *Datastore) Sync(_ context.Context, prefix ds.Key) error {
 }
 
 // PutWithTTL stores the given value with the given TTL, transforming the key first.
-func (d *Datastore) PutWithTTL(_ context.Context, key ds.Key, value []byte, ttl time.Duration) error {
+func (d *Datastore) PutWithTTL(ctx context.Context, key ds.Key, value []byte, ttl time.Duration) error {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error { return remote.putWithTTL(ctx, key.Bytes(), value, ttl) })
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -264,7 +322,10 @@ func (d *Datastore) PutWithTTL(_ context.Context, key ds.Key, value []byte, ttl 
 	return txn.commit()
 }
 
-func (d *Datastore) SetTTL(_ context.Context, key ds.Key, ttl time.Duration) error {
+func (d *Datastore) SetTTL(ctx context.Context, key ds.Key, ttl time.Duration) error {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error { return remote.setTTL(ctx, key.Bytes(), ttl) })
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -281,7 +342,16 @@ func (d *Datastore) SetTTL(_ context.Context, key ds.Key, ttl time.Duration) err
 	return txn.commit()
 }
 
-func (d *Datastore) GetExpiration(_ context.Context, key ds.Key) (time.Time, error) {
+func (d *Datastore) GetExpiration(ctx context.Context, key ds.Key) (time.Time, error) {
+	if d.remote != nil {
+		var expiration time.Time
+		err := d.withRemote(func(remote *remoteClient) error {
+			var err error
+			expiration, err = remote.getExpiration(ctx, key.Bytes())
+			return err
+		})
+		return expiration, err
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -294,7 +364,14 @@ func (d *Datastore) GetExpiration(_ context.Context, key ds.Key) (time.Time, err
 	return txn.getExpiration(key)
 }
 
-func (d *Datastore) Get(_ context.Context, key ds.Key) (value []byte, err error) {
+func (d *Datastore) Get(ctx context.Context, key ds.Key) (value []byte, err error) {
+	if d.remote != nil {
+		err = d.withRemote(func(remote *remoteClient) error {
+			value, err = remote.get(ctx, key.Bytes())
+			return err
+		})
+		return value, err
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -307,7 +384,16 @@ func (d *Datastore) Get(_ context.Context, key ds.Key) (value []byte, err error)
 	return txn.get(key)
 }
 
-func (d *Datastore) Has(_ context.Context, key ds.Key) (bool, error) {
+func (d *Datastore) Has(ctx context.Context, key ds.Key) (bool, error) {
+	if d.remote != nil {
+		var exists bool
+		err := d.withRemote(func(remote *remoteClient) error {
+			var err error
+			exists, err = remote.has(ctx, key.Bytes())
+			return err
+		})
+		return exists, err
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -320,7 +406,14 @@ func (d *Datastore) Has(_ context.Context, key ds.Key) (bool, error) {
 	return txn.has(key)
 }
 
-func (d *Datastore) GetSize(_ context.Context, key ds.Key) (size int, err error) {
+func (d *Datastore) GetSize(ctx context.Context, key ds.Key) (size int, err error) {
+	if d.remote != nil {
+		err = d.withRemote(func(remote *remoteClient) error {
+			size, err = remote.getSize(ctx, key.Bytes())
+			return err
+		})
+		return size, err
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -333,7 +426,10 @@ func (d *Datastore) GetSize(_ context.Context, key ds.Key) (size int, err error)
 	return txn.getSize(key)
 }
 
-func (d *Datastore) Delete(_ context.Context, key ds.Key) error {
+func (d *Datastore) Delete(ctx context.Context, key ds.Key) error {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error { return remote.delete(ctx, key.Bytes()) })
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 
@@ -348,7 +444,16 @@ func (d *Datastore) Delete(_ context.Context, key ds.Key) error {
 	return txn.commit()
 }
 
-func (d *Datastore) Query(_ context.Context, q dsq.Query) (dsq.Results, error) {
+func (d *Datastore) Query(ctx context.Context, q dsq.Query) (dsq.Results, error) {
+	if d.remote != nil {
+		d.closeLk.RLock()
+		closed := d.closed
+		d.closeLk.RUnlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		return d.remote.query(ctx, dsextensions.QueryExt{Query: q}), nil
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -365,6 +470,15 @@ func (d *Datastore) Query(_ context.Context, q dsq.Query) (dsq.Results, error) {
 }
 
 func (d *Datastore) QueryExtended(ctx context.Context, q dsextensions.QueryExt) (dsq.Results, error) {
+	if d.remote != nil {
+		d.closeLk.RLock()
+		closed := d.closed
+		d.closeLk.RUnlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		return d.remote.query(ctx, q), nil
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -381,7 +495,16 @@ func (d *Datastore) QueryExtended(ctx context.Context, q dsextensions.QueryExt) 
 
 // DiskUsage implements the PersistentDatastore interface.
 // It returns the sum of lsm and value log files sizes in bytes.
-func (d *Datastore) DiskUsage() (uint64, error) {
+func (d *Datastore) DiskUsage(ctx context.Context) (uint64, error) {
+	if d.remote != nil {
+		var usage uint64
+		err := d.withRemote(func(remote *remoteClient) error {
+			var err error
+			usage, err = remote.diskUsage(ctx)
+			return err
+		})
+		return usage, err
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
@@ -395,25 +518,62 @@ func (d *Datastore) Close() error {
 	d.closeOnce.Do(func() {
 		close(d.closing)
 	})
+	if d.remote != nil {
+		d.remote.cancelLifetime()
+	}
 	d.closeLk.Lock()
 	defer d.closeLk.Unlock()
 	if d.closed {
 		return ErrClosed
 	}
 	d.closed = true
+	if d.remote != nil {
+		return d.remote.close()
+	}
 	return d.DB.Close()
+}
+
+func (d *Datastore) withRemote(operation func(*remoteClient) error) error {
+	d.closeLk.RLock()
+	defer d.closeLk.RUnlock()
+	if d.closed || d.remote == nil {
+		return ErrClosed
+	}
+	return operation(d.remote)
 }
 
 // Batch creats a new Batch object. This provides a way to do many writes, when
 // there may be too many to fit into a single transaction.
-func (d *Datastore) Batch(_ context.Context) (ds.Batch, error) {
+func (d *Datastore) Batch(ctx context.Context) (ds.Batch, error) {
+	if d.remote != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		d.closeLk.RLock()
+		defer d.closeLk.RUnlock()
+		if d.closed {
+			return nil, ErrClosed
+		}
+		operationID, err := randomRemoteID()
+		if err != nil {
+			return nil, err
+		}
+		remoteBatch := &batch{ds: d, operationID: operationID}
+		runtime.SetFinalizer(remoteBatch, func(abandoned *batch) {
+			if err := abandoned.cancel(); err != nil && !errors.Is(err, ErrClosed) {
+				log.Errorf("cancel abandoned remote batch: %s", err)
+			}
+			log.Error("batch not committed or canceled")
+		})
+		return remoteBatch, nil
+	}
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
 	if d.closed {
 		return nil, ErrClosed
 	}
 
-	b := &batch{d, d.DB.NewWriteBatch()}
+	b := &batch{ds: d, writeBatch: d.DB.NewWriteBatch()}
 	// Ensure that incomplete transaction resources are cleaned up in case
 	// batch is abandoned.
 	runtime.SetFinalizer(b, func(b *batch) {
@@ -424,7 +584,12 @@ func (d *Datastore) Batch(_ context.Context) (ds.Batch, error) {
 	return b, nil
 }
 
-func (d *Datastore) CollectGarbage(_ context.Context) (err error) {
+func (d *Datastore) CollectGarbage(ctx context.Context) (err error) {
+	if d.remote != nil {
+		return d.withRemote(func(remote *remoteClient) error {
+			return remote.collectGarbage(ctx)
+		})
+	}
 	// The idea is to keep calling DB.RunValueLogGC() till Badger no longer has any log files
 	// to GC(which would be indicated by an error, please refer to Badger GC docs).
 	for err == nil {
@@ -449,11 +614,20 @@ func (d *Datastore) gcOnce() error {
 
 var _ ds.Batch = (*batch)(nil)
 
-func (b *batch) Put(_ context.Context, key ds.Key, value []byte) error {
+func (b *batch) Put(ctx context.Context, key ds.Key, value []byte) error {
 	b.ds.closeLk.RLock()
 	defer b.ds.closeLk.RUnlock()
 	if b.ds.closed {
 		return ErrClosed
+	}
+	if b.writeBatch == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return b.appendRemote(&pb.BatchOperation{
+			Operation: pb.BatchOperationType_BATCH_OPERATION_TYPE_PUT,
+			Key:       append([]byte(nil), key.Bytes()...), Value: append([]byte(nil), value...),
+		})
 	}
 	return b.put(key, value)
 }
@@ -462,11 +636,20 @@ func (b *batch) put(key ds.Key, value []byte) error {
 	return b.writeBatch.Set(key.Bytes(), value)
 }
 
-func (b *batch) Delete(_ context.Context, key ds.Key) error {
+func (b *batch) Delete(ctx context.Context, key ds.Key) error {
 	b.ds.closeLk.RLock()
 	defer b.ds.closeLk.RUnlock()
 	if b.ds.closed {
 		return ErrClosed
+	}
+	if b.writeBatch == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return b.appendRemote(&pb.BatchOperation{
+			Operation: pb.BatchOperationType_BATCH_OPERATION_TYPE_DELETE,
+			Key:       append([]byte(nil), key.Bytes()...),
+		})
 	}
 
 	return b.delete(key)
@@ -476,17 +659,46 @@ func (b *batch) delete(key ds.Key) error {
 	return b.writeBatch.Delete(key.Bytes())
 }
 
-func (b *batch) Commit(_ context.Context) error {
+func (b *batch) Commit(ctx context.Context) error {
 	b.ds.closeLk.RLock()
 	defer b.ds.closeLk.RUnlock()
 	if b.ds.closed {
 		return ErrClosed
 	}
 
-	return b.commit()
+	return b.commitContext(ctx)
 }
 
 func (b *batch) commit() error {
+	return b.commitContext(context.Background())
+}
+
+func (b *batch) commitContext(ctx context.Context) error {
+	if b.writeBatch == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.closed {
+			return ErrClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		digest, err := protocol.BatchPayloadDigest(b.operations)
+		if err != nil {
+			return err
+		}
+		if b.commitSent {
+			err = b.ds.remote.resolveBatchStatus(ctx, b.operationID, b.operationSequence, digest, ErrRemoteBatchCommitUncertain, ErrRemoteBatchCommitUncertain)
+		} else {
+			b.commitSent = true
+			err = b.ds.remote.commitBatch(ctx, b.operationID, &b.operationSequence, b.operations, digest)
+		}
+		if !errors.Is(err, ErrRemoteBatchCommitUncertain) {
+			b.closed = true
+			runtime.SetFinalizer(b, nil)
+		}
+		return err
+	}
 	err := b.writeBatch.Flush()
 	if err != nil {
 		// Discard incomplete transaction held by b.writeBatch
@@ -504,19 +716,61 @@ func (b *batch) Cancel() error {
 		return ErrClosed
 	}
 
-	b.cancel()
+	return b.cancel()
+}
+
+func (b *batch) cancel() error {
+	if b.writeBatch == nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.closed {
+			return ErrClosed
+		}
+		digest, err := protocol.BatchPayloadDigest(b.operations)
+		if err != nil {
+			return err
+		}
+		if b.cancelSent {
+			err = b.ds.remote.resolveBatchStatus(context.Background(), b.operationID, b.operationSequence, digest, ErrRemoteBatchCancelUncertain, ErrRemoteBatchCancelUncertain)
+		} else {
+			b.cancelSent = true
+			err = b.ds.remote.cancelBatch(b.operationID, &b.operationSequence, digest)
+		}
+		if errors.Is(err, ErrRemoteBatchCanceled) {
+			err = nil
+		}
+		if !errors.Is(err, ErrRemoteBatchCancelUncertain) {
+			b.closed = true
+			runtime.SetFinalizer(b, nil)
+		}
+		return err
+	}
+	b.writeBatch.Cancel()
+	runtime.SetFinalizer(b, nil)
 	return nil
 }
 
-func (b *batch) cancel() {
-	b.writeBatch.Cancel()
-	runtime.SetFinalizer(b, nil)
+func (b *batch) appendRemote(operation *pb.BatchOperation) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.commitSent || b.cancelSent {
+		return ErrClosed
+	}
+	operations := append(b.operations, operation)
+	if err := protocol.ValidateBatchOperations(operations); err != nil {
+		return err
+	}
+	b.operations = operations
+	return nil
 }
 
 var _ ds.Datastore = (*txn)(nil)
 var _ ds.TTLDatastore = (*txn)(nil)
 
-func (t *txn) Put(_ context.Context, key ds.Key, value []byte) error {
+func (t *txn) Put(ctx context.Context, key ds.Key, value []byte) error {
+	if t.remoteID != "" {
+		return t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_PUT, Key: key.Bytes(), Value: value}, nil)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -529,7 +783,10 @@ func (t *txn) put(key ds.Key, value []byte) error {
 	return t.txn.Set(key.Bytes(), value)
 }
 
-func (t *txn) Sync(_ context.Context, prefix ds.Key) error {
+func (t *txn) Sync(ctx context.Context, prefix ds.Key) error {
+	if t.remoteID != "" {
+		return t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_SYNC}, nil)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -539,7 +796,10 @@ func (t *txn) Sync(_ context.Context, prefix ds.Key) error {
 	return nil
 }
 
-func (t *txn) PutWithTTL(_ context.Context, key ds.Key, value []byte, ttl time.Duration) error {
+func (t *txn) PutWithTTL(ctx context.Context, key ds.Key, value []byte, ttl time.Duration) error {
+	if t.remoteID != "" {
+		return t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_PUT_WITH_TTL, Key: key.Bytes(), Value: value, TtlNanoseconds: int64(ttl)}, nil)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -552,7 +812,14 @@ func (t *txn) putWithTTL(key ds.Key, value []byte, ttl time.Duration) error {
 	return t.txn.SetEntry(badger.NewEntry(key.Bytes(), value).WithTTL(ttl))
 }
 
-func (t *txn) GetExpiration(_ context.Context, key ds.Key) (time.Time, error) {
+func (t *txn) GetExpiration(ctx context.Context, key ds.Key) (time.Time, error) {
+	if t.remoteID != "" {
+		result := new(pb.IntReply)
+		if err := t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_GET_EXPIRATION, Key: key.Bytes()}, result); err != nil {
+			return time.Time{}, err
+		}
+		return time.Unix(result.GetValue(), 0), nil
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -572,7 +839,10 @@ func (t *txn) getExpiration(key ds.Key) (time.Time, error) {
 	return time.Unix(int64(item.ExpiresAt()), 0), nil
 }
 
-func (t *txn) SetTTL(_ context.Context, key ds.Key, ttl time.Duration) error {
+func (t *txn) SetTTL(ctx context.Context, key ds.Key, ttl time.Duration) error {
+	if t.remoteID != "" {
+		return t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_SET_TTL, Key: key.Bytes(), TtlNanoseconds: int64(ttl)}, nil)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -593,7 +863,14 @@ func (t *txn) setTTL(key ds.Key, ttl time.Duration) error {
 
 }
 
-func (t *txn) Get(_ context.Context, key ds.Key) ([]byte, error) {
+func (t *txn) Get(ctx context.Context, key ds.Key) ([]byte, error) {
+	if t.remoteID != "" {
+		result := new(pb.ValueReply)
+		if err := t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_GET, Key: key.Bytes()}, result); err != nil {
+			return nil, err
+		}
+		return result.GetValue(), nil
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -615,7 +892,14 @@ func (t *txn) get(key ds.Key) ([]byte, error) {
 	return item.ValueCopy(nil)
 }
 
-func (t *txn) Has(_ context.Context, key ds.Key) (bool, error) {
+func (t *txn) Has(ctx context.Context, key ds.Key) (bool, error) {
+	if t.remoteID != "" {
+		result := new(pb.BoolReply)
+		if err := t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_HAS, Key: key.Bytes()}, result); err != nil {
+			return false, err
+		}
+		return result.GetValue(), nil
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -637,7 +921,14 @@ func (t *txn) has(key ds.Key) (bool, error) {
 	}
 }
 
-func (t *txn) GetSize(_ context.Context, key ds.Key) (int, error) {
+func (t *txn) GetSize(ctx context.Context, key ds.Key) (int, error) {
+	if t.remoteID != "" {
+		result := new(pb.IntReply)
+		if err := t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_GET_SIZE, Key: key.Bytes()}, result); err != nil {
+			return -1, err
+		}
+		return int(result.GetValue()), nil
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -659,7 +950,10 @@ func (t *txn) getSize(key ds.Key) (int, error) {
 	}
 }
 
-func (t *txn) Delete(_ context.Context, key ds.Key) error {
+func (t *txn) Delete(ctx context.Context, key ds.Key) error {
+	if t.remoteID != "" {
+		return t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_DELETE, Key: key.Bytes()}, nil)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -673,7 +967,10 @@ func (t *txn) delete(key ds.Key) error {
 	return t.txn.Delete(key.Bytes())
 }
 
-func (t *txn) Query(_ context.Context, q dsq.Query) (dsq.Results, error) {
+func (t *txn) Query(ctx context.Context, q dsq.Query) (dsq.Results, error) {
+	if t.remoteID != "" {
+		return t.remoteQuery(ctx, dsextensions.QueryExt{Query: q})
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -685,6 +982,9 @@ func (t *txn) Query(_ context.Context, q dsq.Query) (dsq.Results, error) {
 }
 
 func (t *txn) QueryExtended(ctx context.Context, q dsextensions.QueryExt) (dsq.Results, error) {
+	if t.remoteID != "" {
+		return t.remoteQuery(ctx, q)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -1011,7 +1311,10 @@ func (t *txn) query(q dsextensions.QueryExt) (dsq.Results, error) {
 	return results, nil
 }
 
-func (t *txn) Commit(_ context.Context) error {
+func (t *txn) Commit(ctx context.Context) error {
+	if t.remoteID != "" {
+		return t.commitRemote(ctx)
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -1027,6 +1330,9 @@ func (t *txn) commit() error {
 
 // Alias to commit
 func (t *txn) Close() error {
+	if t.remoteID != "" {
+		return t.commitRemote(context.Background())
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -1039,7 +1345,11 @@ func (t *txn) close() error {
 	return t.txn.Commit()
 }
 
-func (t *txn) Discard(_ context.Context) {
+func (t *txn) Discard(ctx context.Context) {
+	if t.remoteID != "" {
+		t.discardRemote(ctx)
+		return
+	}
 	t.ds.closeLk.RLock()
 	defer t.ds.closeLk.RUnlock()
 	if t.ds.closed {
@@ -1051,6 +1361,84 @@ func (t *txn) Discard(_ context.Context) {
 
 func (t *txn) discard() {
 	t.txn.Discard()
+}
+
+func (t *txn) remoteOperation(ctx context.Context, request *pb.TransactionOperationRequest, result proto.Message) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.commitSent {
+		return ErrClosed
+	}
+	t.ds.closeLk.RLock()
+	defer t.ds.closeLk.RUnlock()
+	if t.ds.closed || t.ds.remote == nil {
+		return ErrClosed
+	}
+	return t.ds.remote.transactionOperation(ctx, request, result)
+}
+
+func (t *txn) remoteQuery(ctx context.Context, query dsextensions.QueryExt) (dsq.Results, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.commitSent {
+		return nil, ErrClosed
+	}
+	t.ds.closeLk.RLock()
+	if t.ds.closed || t.ds.remote == nil {
+		t.ds.closeLk.RUnlock()
+		return nil, ErrClosed
+	}
+	return t.ds.remote.queryTransaction(ctx, t.remoteID, query, t.ds.closeLk.RUnlock), nil
+}
+
+func (t *txn) commitRemote(ctx context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t.ds.closeLk.RLock()
+	defer t.ds.closeLk.RUnlock()
+	if t.ds.closed || t.ds.remote == nil {
+		if t.commitSent {
+			return fmt.Errorf("%w: datastore closed before commit status could be recovered", ErrRemoteCommitUncertain)
+		}
+		return ErrClosed
+	}
+	var err error
+	if t.commitSent {
+		err = t.ds.remote.resolveCommitStatus(ctx, t.remoteID, t.commitOperationID, ErrRemoteCommitUncertain)
+	} else {
+		t.commitSent = true
+		err = t.ds.remote.commitTransaction(ctx, t.remoteID, t.commitOperationID)
+	}
+	if !errors.Is(err, ErrRemoteCommitUncertain) {
+		t.closed = true
+		runtime.SetFinalizer(t, nil)
+	}
+	return err
+}
+
+func (t *txn) discardRemote(ctx context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed || t.commitSent {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	t.closed = true
+	runtime.SetFinalizer(t, nil)
+	t.ds.closeLk.RLock()
+	defer t.ds.closeLk.RUnlock()
+	if t.ds.closed || t.ds.remote == nil {
+		return
+	}
+	_ = t.ds.remote.discardTransaction(ctx, t.remoteID)
 }
 
 // filter returns _true_ if we should filter (skip) the entry
