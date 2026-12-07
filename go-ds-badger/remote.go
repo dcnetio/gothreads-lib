@@ -30,7 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const defaultRemoteSocket = "/run/dcnet/badger-service.sock"
+const defaultRemoteSocket = "/run/dcnetio/badger-service.sock"
 const remoteCleanupTimeout = 5 * time.Second
 
 var (

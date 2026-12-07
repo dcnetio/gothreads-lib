@@ -128,6 +128,11 @@ func NewDatastore(path string, options *Options) (*Datastore, error) {
 			syncWrites: options != nil && options.SyncWrites,
 		}, nil
 	}
+	return NewLocalDatastore(path, options)
+}
+
+// NewLocalDatastore opens an explicitly local store without remote routing.
+func NewLocalDatastore(path string, options *Options) (*Datastore, error) {
 	// Copy the options because we modify them.
 	var opt badger.Options
 	var gcDiscardRatio float64

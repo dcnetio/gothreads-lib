@@ -89,7 +89,7 @@ func TestNativeRemoteEndpointDoesNotRequireEnclaveIdentity(t *testing.T) {
 	remoteEndpoint.allowIncomplete = false
 	remoteEndpoint.mode = "native"
 	remoteEndpoint.storePath = "/tmp/ipfslite"
-	remoteEndpoint.socketPath = "/run/dcnet/badger-service.sock"
+	remoteEndpoint.socketPath = "/run/dcnetio/badger-service.sock"
 	remoteEndpoint.Unlock()
 	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string) (*remoteClient, error) {
 		return nil, errors.New("test dial")
