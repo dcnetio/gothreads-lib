@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,6 +112,61 @@ func TestNativeRemoteEndpointDoesNotRequireEnclaveIdentity(t *testing.T) {
 	_, matched, err := newConfiguredRemote("/tmp/ipfslite", &options)
 	if !matched || errors.Is(err, ErrRemoteBackendIncomplete) || !strings.Contains(err.Error(), "test dial") {
 		t.Fatalf("native endpoint required identity or bypassed incomplete guard: matched=%t err=%v", matched, err)
+	}
+}
+
+func TestRemoteRoutingDoesNotCreateLocalFallback(t *testing.T) {
+	remoteEndpoint.RLock()
+	enabled, mode, socket, storePath := remoteEndpoint.enabled, remoteEndpoint.mode, remoteEndpoint.socketPath, remoteEndpoint.storePath
+	remoteEndpoint.RUnlock()
+	originalDial := remoteDialAndAttestMode
+	t.Cleanup(func() {
+		remoteEndpoint.Lock()
+		remoteEndpoint.enabled, remoteEndpoint.mode, remoteEndpoint.socketPath, remoteEndpoint.storePath = enabled, mode, socket, storePath
+		remoteEndpoint.Unlock()
+		remoteDialAndAttestMode = originalDial
+	})
+	root := t.TempDir()
+	remotePath := filepath.Join(root, "ipfslite")
+	ConfigureRemoteNativeEndpoint(true, "", remotePath)
+	dialErr := errors.New("service unavailable")
+	remoteDialAndAttestMode = func(_ context.Context, socket string, _, _ []byte, _, mode string) (*remoteClient, error) {
+		if socket != defaultRemoteSocket || mode != "native" {
+			t.Fatalf("unexpected endpoint: %s %s", socket, mode)
+		}
+		return nil, dialErr
+	}
+	options := DefaultOptions
+	options.EncryptionKey = make([]byte, 32)
+	if store, err := NewDatastore(remotePath, &options); store != nil || !errors.Is(err, dialErr) {
+		t.Fatalf("remote failure was not propagated: %v", err)
+	}
+	if _, err := os.Stat(remotePath); !os.IsNotExist(err) {
+		t.Fatalf("remote failure created local storage: %v", err)
+	}
+	localPath := filepath.Join(root, "ipfspeer")
+	if store, err := NewDatastore(localPath, &options); store != nil || err == nil {
+		t.Fatal("implicit encrypted local fallback accepted")
+	}
+	for i := 0; i < 2; i++ {
+		local, err := NewLocalDatastore(localPath, &options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := ds.NewKey("legacy")
+		if i == 0 {
+			err = local.Put(context.Background(), key, []byte("preserved"))
+		} else {
+			var value []byte
+			value, err = local.Get(context.Background(), key)
+			if string(value) != "preserved" {
+				t.Error("local value changed after reopen")
+			}
+		}
+		closeErr := local.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("local operation: %v; close: %v", err, closeErr)
+		}
 	}
 }
 

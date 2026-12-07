@@ -2,7 +2,9 @@
 
 The `go-ds-badger` package keeps its existing public API while optionally forwarding datastore operations to the local EGo/TEE Badger Service.
 
-The remote backend is enabled only through `ConfigureRemoteEndpoint`; environment variables cannot enable it. `ConfigureRemoteIdentity` requires the hard-coded Badger Service EnclaveID and the technical-committee signature of the running dcnode enclave.
+The remote backend is enabled through `ConfigureRemoteEndpoint` (TEE) or `ConfigureRemoteNativeEndpoint` (native); environment variables cannot enable it. In TEE mode, `ConfigureRemoteIdentity` requires the hard-coded Badger Service EnclaveID and the technical-committee signature of the running dcnode enclave.
+
+The default socket is `/run/dcnetio/badger-service.sock`; update client configuration, service arguments and shared directory mounts together. `NewDatastore` routes only the configured store path remotely and propagates connection errors without opening a local fallback. Encrypted stores at other paths are rejected by automatic routing. Use `NewLocalDatastore` explicitly for known local databases, including legacy dcnode stores that inherited the ipfslite encryption key. The caller must select and validate the existing key; this constructor neither detects nor rotates keys. Never use it as a fallback after a remote connection failure.
 
 For an explicitly same-host deployment, `ConfigureRemoteNativeEndpoint` selects the native protocol mode. It is Unix-socket-only: socket directory/file permissions and same-user/container mounting are the authentication boundary, with no enclave proof. Do not expose this endpoint over TCP or use it across hosts. Native mode never falls back to TEE, and TEE mode never falls back to native.
 
@@ -27,7 +29,7 @@ Implemented so far:
 - active remote transactions expire after five minutes of inactivity; finalizer and background Batch cancellation/status recovery use bounded cleanup timeouts
 - typed remote mappings for GC already running, incomplete GC and read-only transaction errors while preserving generic resource-limit messages
 
-Remote mode still returns `ErrRemoteBackendIncomplete` by default until end-to-end enclave validation explicitly clears the production gate. Production `badgerService.enabled` must remain false while the gate is present. `AllowIncompleteRemoteBackendForDevelopment` remains only for controlled development and must never be called by production dcnode code.
+TEE remote mode still returns `ErrRemoteBackendIncomplete` by default until end-to-end enclave validation explicitly clears the production gate. Production TEE deployments must keep `badgerService.enabled` false while the gate is present. Native mode bypasses this TEE-specific gate but still requires production snapshot and failure-recovery validation. `AllowIncompleteRemoteBackendForDevelopment` remains only for controlled development and must never be called by production dcnode code.
 
 When dcnode is eventually deployed with `badgerService.enabled: true`, Badger Service is a strict startup dependency. `DefaultNetwork` opens, attests and provisions the remote encrypted ipfslite datastore before constructing the libp2p host, and dcnode starts its local upgrade/secret HTTP server only after `DefaultNetwork` succeeds. A missing socket, failed attestation, rejected client identity, wrong engine key or failed store provisioning therefore aborts dcnode startup before its HTTP, CID or libp2p application services become available. With `badgerService.enabled: false`, dcnode intentionally uses the legacy local datastore and has no dependency on Badger Service.
 
