@@ -35,7 +35,6 @@ const remoteCleanupTimeout = 5 * time.Second
 
 var (
 	ErrBadgerServiceIdentityNotConfigured = errors.New("Badger Service enclave ID is not configured")
-	ErrRemoteBackendIncomplete            = errors.New("remote Badger backend is not fully enabled")
 	ErrRemoteCommitUncertain              = errors.New("remote transaction commit outcome is unknown")
 	ErrRemoteBatchCommitUncertain         = errors.New("remote batch commit outcome is unknown")
 	ErrRemoteBatchCancelUncertain         = errors.New("remote batch cancel outcome is unknown")
@@ -82,15 +81,6 @@ func ConfigureRemoteNativeEndpoint(enabled bool, socketPath, storePath string) {
 	remoteEndpoint.mode = "native"
 	remoteEndpoint.socketPath = socketPath
 	remoteEndpoint.storePath = storePath
-	remoteEndpoint.Unlock()
-}
-
-// AllowIncompleteRemoteBackendForDevelopment enables the currently incomplete
-// RPC backend. Production callers must not call this until DiskUsage and GC
-// compatibility has been implemented and the full backend has been validated.
-func AllowIncompleteRemoteBackendForDevelopment() {
-	remoteEndpoint.Lock()
-	remoteEndpoint.allowIncomplete = true
 	remoteEndpoint.Unlock()
 }
 
@@ -161,7 +151,6 @@ func (e *remoteResultError) Unwrap() error { return e.err }
 func newConfiguredRemote(path string, options *Options) (*remoteClient, bool, error) {
 	remoteEndpoint.RLock()
 	enabled := remoteEndpoint.enabled
-	allowIncomplete := remoteEndpoint.allowIncomplete
 	mode := remoteEndpoint.mode
 	configuredPath := remoteEndpoint.storePath
 	socketPath := remoteEndpoint.socketPath
@@ -191,9 +180,6 @@ func newConfiguredRemote(path string, options *Options) (*remoteClient, bool, er
 	}
 	if mode == "" {
 		mode = "tee"
-	}
-	if mode != "native" && !allowIncomplete {
-		return nil, true, ErrRemoteBackendIncomplete
 	}
 	serviceEnclaveID := ""
 	var clientSignature []byte
@@ -389,6 +375,9 @@ func (r *remoteClient) has(ctx context.Context, key []byte) (bool, error) {
 func (r *remoteClient) getSize(ctx context.Context, key []byte) (int, error) {
 	payload, err := r.callContext(ctx, "GetSize", &pb.KeyRequest{Key: key})
 	if err != nil {
+		if errors.Is(err, ds.ErrNotFound) {
+			return -1, ds.ErrNotFound
+		}
 		return -1, err
 	}
 	result := new(pb.IntReply)
@@ -621,6 +610,10 @@ func (r *remoteClient) beginTransaction(ctx context.Context, readOnly bool) (str
 func (r *remoteClient) transactionOperation(ctx context.Context, request *pb.TransactionOperationRequest, result proto.Message) error {
 	payload, err := r.callContext(ctx, "TransactionOperation", request)
 	if err != nil {
+		var resultErr *remoteResultError
+		if errors.As(err, &resultErr) {
+			return resultErr.err
+		}
 		return err
 	}
 	if result == nil {
@@ -1021,7 +1014,13 @@ func (r *remoteClient) callContext(ctx context.Context, method string, message p
 	defer r.release()
 	payload, err := r.callContextLocked(rpcContext, method, message)
 	if errors.Is(err, errRemoteSessionReplaced) && isReadOnlyRemoteMethod(method) {
-		return r.callContextLockedWithoutReattest(rpcContext, method, message)
+		payload, err = r.callContextLockedWithoutReattest(rpcContext, method, message)
+	}
+	if isReadOnlyRemoteMethod(method) {
+		var resultErr *remoteResultError
+		if errors.As(err, &resultErr) {
+			return payload, resultErr.err
+		}
 	}
 	return payload, err
 }

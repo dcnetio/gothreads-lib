@@ -6,6 +6,8 @@ The remote backend is enabled through `ConfigureRemoteEndpoint` (TEE) or `Config
 
 The default socket is `/run/dcnetio/badger-service.sock`; update client configuration, service arguments and shared directory mounts together. `NewDatastore` routes only the configured store path remotely and propagates connection errors without opening a local fallback. Encrypted stores at other paths are rejected by automatic routing. Use `NewLocalDatastore` explicitly for known local databases, including legacy dcnode stores that inherited the ipfslite encryption key. The caller must select and validate the existing key; this constructor neither detects nor rotates keys. Never use it as a fallback after a remote connection failure.
 
+Read operations and individual transaction operations return the mapped datastore error directly, preserving sentinel equality required by Boxo blockstore for `Get` and `GetSize`. Commit and batch recovery retain their internal result payload wrappers. Regression tests verify that missing remote blocks are recognized by `ipld.IsNotFound` rather than reported as unexpected Bitswap storage errors.
+
 For an explicitly same-host deployment, `ConfigureRemoteNativeEndpoint` selects the native protocol mode. It is Unix-socket-only: socket directory/file permissions and same-user/container mounting are the authentication boundary, with no enclave proof. Do not expose this endpoint over TCP or use it across hosts. Native mode never falls back to TEE, and TEE mode never falls back to native.
 
 Implemented so far:
@@ -29,7 +31,7 @@ Implemented so far:
 - active remote transactions expire after five minutes of inactivity; finalizer and background Batch cancellation/status recovery use bounded cleanup timeouts
 - typed remote mappings for GC already running, incomplete GC and read-only transaction errors while preserving generic resource-limit messages
 
-TEE remote mode still returns `ErrRemoteBackendIncomplete` by default until end-to-end enclave validation explicitly clears the production gate. Production TEE deployments must keep `badgerService.enabled` false while the gate is present. Native mode bypasses this TEE-specific gate but still requires production snapshot and failure-recovery validation. `AllowIncompleteRemoteBackendForDevelopment` remains only for controlled development and must never be called by production dcnode code.
+TEE remote mode attempts the configured socket once the service identity and client signature are configured. Connection, attestation, provisioning and datastore errors fail startup; there is no fallback to local storage. Deployments should validate enclave measurements, production snapshots and failure recovery before switching production traffic. Native mode uses the same strict startup dependency but substitutes same-host Unix-socket permissions for enclave attestation.
 
 When dcnode is eventually deployed with `badgerService.enabled: true`, Badger Service is a strict startup dependency. `DefaultNetwork` opens, attests and provisions the remote encrypted ipfslite datastore before constructing the libp2p host, and dcnode starts its local upgrade/secret HTTP server only after `DefaultNetwork` succeeds. A missing socket, failed attestation, rejected client identity, wrong engine key or failed store provisioning therefore aborts dcnode startup before its HTTP, CID or libp2p application services become available. With `badgerService.enabled: false`, dcnode intentionally uses the legacy local datastore and has no dependency on Badger Service.
 
@@ -50,5 +52,7 @@ The client must retain the stable operation ID. The official client retains unce
 Remote `Batch` accepts at most 4096 operations, 32 MiB of aggregate key/value data, and 16 MiB per value. It is atomic and ordered, but the client buffers the complete operation list and sends it in one RPC. It is therefore not a streaming replacement for Badger's native `WriteBatch`; callers must split larger workloads and lose cross-batch atomicity.
 
 The tagged integration test in `badger-service/integration` connects this official client to the real service handlers and a temporary encrypted Badger database by injecting an already established AEAD session through code compiled only with `badger_service_integration`. It validates the encrypted data plane, including missing keys, conflicts, discard, batch, close, and encrypted persistence. It does not call or validate `dialAndAttest`, EGo reports, enclave signatures, UDS permissions, or production takeover.
+
+An additional native integration test uses a real Unix socket and the production constructor and handshake to provision an existing encrypted database, read old data, persist new data, and re-handshake after restarting the service. This covers native transport and provisioning without test-session injection; it does not validate EGo local attestation.
 
 Garbage collection checks cancellation between rounds. Badger's `RunValueLogGC` call is synchronous, so one round already in progress is not preemptible; cancellation takes effect before the next round.

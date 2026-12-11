@@ -19,8 +19,11 @@ import (
 	protocol "github.com/dcnetio/badger-rpc-protocol"
 	pb "github.com/dcnetio/badger-rpc-protocol/gen/go/badgerrpc/v1"
 	dsextensions "github.com/dcnetio/gothreads-lib/go-datastore-extensions"
+	"github.com/ipfs/boxo/blockstore"
+	blocks "github.com/ipfs/go-block-format"
 	ds "github.com/ipfs/go-datastore"
 	dsq "github.com/ipfs/go-datastore/query"
+	ipld "github.com/ipfs/go-ipld-format"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -40,23 +43,43 @@ func TestConfigureRemoteIdentityRejectsPlaceholder(t *testing.T) {
 	}
 }
 
-func TestRemoteBackendFailsClosedWhileIncomplete(t *testing.T) {
+func TestTEERemoteEndpointAttemptsConnectionAfterIdentitySetup(t *testing.T) {
 	remoteEndpoint.Lock()
 	originalEnabled := remoteEndpoint.enabled
-	originalAllowIncomplete := remoteEndpoint.allowIncomplete
+	originalMode := remoteEndpoint.mode
 	originalSocketPath := remoteEndpoint.socketPath
 	originalStorePath := remoteEndpoint.storePath
 	remoteEndpoint.enabled = true
-	remoteEndpoint.allowIncomplete = false
+	remoteEndpoint.mode = "tee"
 	remoteEndpoint.storePath = "/tmp/ipfslite"
+	remoteEndpoint.socketPath = "/run/dcnetio/badger-service.sock"
 	remoteEndpoint.Unlock()
+	originalIdentity := remoteIdentity.serviceEnclaveID
+	originalSignature := append([]byte(nil), remoteIdentity.clientSignature...)
+	remoteIdentity.Lock()
+	remoteIdentity.serviceEnclaveID = strings.Repeat("1", 64)
+	remoteIdentity.clientSignature = []byte("test-signature")
+	remoteIdentity.Unlock()
+	originalDial := remoteDialAndAttestMode
+	dialErr := errors.New("test dial reached")
+	remoteDialAndAttestMode = func(_ context.Context, socket string, _, signature []byte, enclaveID, mode string) (*remoteClient, error) {
+		if socket != "/run/dcnetio/badger-service.sock" || mode != "tee" || enclaveID != strings.Repeat("1", 64) || !bytes.Equal(signature, []byte("test-signature")) {
+			t.Fatalf("unexpected TEE endpoint args: socket=%s mode=%s enclaveID=%s", socket, mode, enclaveID)
+		}
+		return nil, dialErr
+	}
 	t.Cleanup(func() {
 		remoteEndpoint.Lock()
 		remoteEndpoint.enabled = originalEnabled
-		remoteEndpoint.allowIncomplete = originalAllowIncomplete
+		remoteEndpoint.mode = originalMode
 		remoteEndpoint.socketPath = originalSocketPath
 		remoteEndpoint.storePath = originalStorePath
 		remoteEndpoint.Unlock()
+		remoteIdentity.Lock()
+		remoteIdentity.serviceEnclaveID = originalIdentity
+		remoteIdentity.clientSignature = originalSignature
+		remoteIdentity.Unlock()
+		remoteDialAndAttestMode = originalDial
 	})
 
 	options := DefaultOptions
@@ -65,8 +88,8 @@ func TestRemoteBackendFailsClosedWhileIncomplete(t *testing.T) {
 	if !matched {
 		t.Fatal("configured remote path did not match")
 	}
-	if !errors.Is(err, ErrRemoteBackendIncomplete) {
-		t.Fatalf("expected incomplete-backend error, got %v", err)
+	if !errors.Is(err, dialErr) {
+		t.Fatalf("TEE endpoint was rejected before dialing service: %v", err)
 	}
 	_, matched, err = newConfiguredRemote("/tmp/wrong-ipfslite", &options)
 	if !matched || err == nil {
@@ -110,7 +133,7 @@ func TestNativeRemoteEndpointDoesNotRequireEnclaveIdentity(t *testing.T) {
 	options := DefaultOptions
 	options.EncryptionKey = make([]byte, 32)
 	_, matched, err := newConfiguredRemote("/tmp/ipfslite", &options)
-	if !matched || errors.Is(err, ErrRemoteBackendIncomplete) || !strings.Contains(err.Error(), "test dial") {
+	if !matched || !strings.Contains(err.Error(), "test dial") {
 		t.Fatalf("native endpoint required identity or bypassed incomplete guard: matched=%t err=%v", matched, err)
 	}
 }
@@ -604,6 +627,63 @@ func TestMapRemoteErrorSentinels(t *testing.T) {
 	if generic == nil || generic.Error() != "transaction limit reached" || errors.Is(generic, ErrRemoteGarbageCollectionIncomplete) {
 		t.Fatalf("generic resource mapping = %v", generic)
 	}
+}
+
+type notFoundGetSizeServer struct {
+	pb.UnimplementedDatastoreServer
+}
+
+func (notFoundGetSizeServer) GetSize(_ context.Context, request *pb.SecureRequest) (*pb.SecureReply, error) {
+	return secureTestErrorReply(request, "GetSize", ds.ErrNotFound)
+}
+
+func (notFoundGetSizeServer) Get(_ context.Context, request *pb.SecureRequest) (*pb.SecureReply, error) {
+	return secureTestErrorReply(request, "Get", ds.ErrNotFound)
+}
+
+func TestRemoteGetSizeNotFoundPreservesDatastoreSentinel(t *testing.T) {
+	connection, cleanup := newRemoteTestConnection(t, notFoundGetSizeServer{})
+	defer cleanup()
+	aead, err := protocol.NewAEAD(bytes.Repeat([]byte{8}, protocol.SessionKeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	datastore := &Datastore{
+		remote:  &remoteClient{conn: connection, client: pb.NewDatastoreClient(connection), sessionID: "not-found-session", aead: aead},
+		closing: make(chan struct{}),
+	}
+	size, err := datastore.GetSize(context.Background(), ds.NewKey("/missing"))
+	if size != -1 || err != ds.ErrNotFound {
+		t.Fatalf("remote GetSize = (%d, %v), want (-1, exact datastore.ErrNotFound)", size, err)
+	}
+	bs := blockstore.NewBlockstore(datastore)
+	cid := blocks.NewBlock([]byte("missing-block")).Cid()
+	if _, err := bs.GetSize(context.Background(), cid); !ipld.IsNotFound(err) {
+		t.Fatalf("Bitswap-facing GetSize did not recognize missing block: %v", err)
+	}
+	if _, err := bs.Get(context.Background(), cid); !ipld.IsNotFound(err) {
+		t.Fatalf("blockstore Get did not recognize missing block: %v", err)
+	}
+}
+
+func secureTestErrorReply(request *pb.SecureRequest, method string, operationErr error) (*pb.SecureReply, error) {
+	plain, err := proto.Marshal(&pb.OperationResult{ErrorCode: pb.ErrorCode_ERROR_CODE_NOT_FOUND, ErrorMessage: operationErr.Error()})
+	if err != nil {
+		return nil, err
+	}
+	key := bytes.Repeat([]byte{8}, protocol.SessionKeySize)
+	aead, err := protocol.NewAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	sequence := request.GetSequence()
+	requestID := request.GetRequestId()
+	aad := protocol.SecureAAD(request.GetSessionId(), sequence, requestID, method)
+	nonce, ciphertext, err := protocol.Seal(aead, plain, aad)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.SecureReply{Sequence: sequence, RequestId: requestID, Nonce: nonce, Ciphertext: ciphertext}, nil
 }
 
 func newRemoteQueryTestClient(t *testing.T) (*remoteClient, *queryTestServer, func()) {

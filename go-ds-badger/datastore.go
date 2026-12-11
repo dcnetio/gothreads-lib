@@ -930,6 +930,9 @@ func (t *txn) GetSize(ctx context.Context, key ds.Key) (int, error) {
 	if t.remoteID != "" {
 		result := new(pb.IntReply)
 		if err := t.remoteOperation(ctx, &pb.TransactionOperationRequest{TransactionId: t.remoteID, Operation: pb.TransactionOperation_TRANSACTION_OPERATION_GET_SIZE, Key: key.Bytes()}, result); err != nil {
+			if errors.Is(err, ds.ErrNotFound) {
+				return -1, ds.ErrNotFound
+			}
 			return -1, err
 		}
 		return int(result.GetValue()), nil
