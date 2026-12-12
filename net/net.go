@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	gonet "net"
 	"sort"
 	"strings"
@@ -80,9 +81,21 @@ func (t semaThreadUpdate) Key() string {
 	return "tu:" + string(t)
 }
 
+// semaRecordApply serializes remote reducers without acquiring the writer lock.
+type semaRecordApply thread.ID
+
+func (t semaRecordApply) Key() string { return "apply:" + string(t) }
+
 // net is an implementation of app.Net.
 type net struct {
-	conf Config
+	conf        Config
+	recordHints recordReadHints
+	readers     chan struct{}
+	lifecycle   sync.Mutex
+	active      sync.WaitGroup
+	closing     bool
+	closeOnce   sync.Once
+	closeErr    error
 
 	format.DAGService
 	host   host.Host
@@ -159,9 +172,11 @@ func NewNetwork(
 		return nil, err
 	}
 
+	conf.NetPullingLimit = min(conf.NetPullingLimit, maxPullPage)
 	ctx, cancel := context.WithCancel(ctx)
 	n := &net{
 		conf:            conf,
+		readers:         make(chan struct{}, 32),
 		DAGService:      ds,
 		host:            h,
 		bstore:          bstore,
@@ -206,7 +221,7 @@ func NewNetwork(
 	return n, nil
 }
 
-func (n *net) countRecords(ctx context.Context, tid thread.ID, rid cid.Cid) (int64, error) {
+func (n *net) countRecords(ctx context.Context, tid thread.ID, lid peer.ID, rid cid.Cid) (int64, error) {
 	var (
 		cursor        = rid
 		counter int64 = 0
@@ -216,13 +231,36 @@ func (n *net) countRecords(ctx context.Context, tid thread.ID, rid cid.Cid) (int
 		return 0, err
 	}
 
+	var remote context.Context
+	seen := make(map[cid.Cid]struct{})
 	for cursor.Defined() {
-		r, err := cbor.GetRecord(ctx, n, cursor, sk)
-		if err != nil {
+		if _, exists := seen[cursor]; exists {
+			return 0, errors.New("record chain contains a cycle")
+		}
+		seen[cursor] = struct{}{}
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
+		r, err := n.localRecord(ctx, cursor, sk)
+		if err != nil {
+			// Old heads may be missing local envelopes. Share a single timeout
+			// across all network reads for this log.
+			if remote == nil {
+				var cancel context.CancelFunc
+				remote, cancel = context.WithTimeout(ctx, PullTimeout)
+				defer cancel()
+			}
+			r, err = cbor.GetRecord(remote, n, cursor, sk)
+			if err != nil {
+				return 0, err
+			}
+		}
+		// A counter-less legacy head may still have a committed prefix.
+		if next, pos, err := n.recordLink(tid, recordPrefix(lid), r.PrevID()); err == nil && next.Equals(cursor) && pos > 0 && pos <= math.MaxInt64-counter {
+			return counter + pos, nil
+		}
 		cursor = r.PrevID()
-		counter += 1
+		counter++
 	}
 	return counter, nil
 }
@@ -251,15 +289,17 @@ func (n *net) migrateHeadsIfNeeded(ctx context.Context, ls lstore.Logstore) (err
 			if err != nil {
 				return err
 			}
+			changed := false
 			hslice := make([]thread.Head, 0)
 			for _, h := range heads {
 				// In this case we didn't migrate the thread
 				if h.Counter == thread.CounterUndef && h.ID != cid.Undef {
+					changed = true
 					if !isMigrationNeeded {
 						log.Info("starting migrating heads")
 						isMigrationNeeded = true
 					}
-					counter, err := n.countRecords(ctx, tid, h.ID)
+					counter, err := n.countRecords(ctx, tid, l.ID, h.ID)
 					if err != nil {
 						return err
 					}
@@ -269,6 +309,9 @@ func (n *net) migrateHeadsIfNeeded(ctx context.Context, ls lstore.Logstore) (err
 				} else {
 					hslice = append(hslice, h)
 				}
+			}
+			if !changed {
+				continue
 			}
 			err = ls.SetHeads(tid, l.ID, hslice)
 			if err != nil {
@@ -284,19 +327,42 @@ func (n *net) migrateHeadsIfNeeded(ctx context.Context, ls lstore.Logstore) (err
 	return nil
 }
 
-func (n *net) Close() (err error) {
-	// Wait for all thread pulls to finish
-	n.semaphores.Stop()
+// begin pins network resources through shutdown without holding a writer
+// lock. Nested operations can return cancellation while Close waits.
+func (n *net) begin(ctx context.Context) (context.Context, func(), error) {
+	n.lifecycle.Lock()
+	defer n.lifecycle.Unlock()
+	if n.closing {
+		return nil, nil, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	n.active.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(n.ctx, cancel)
+	return ctx, func() { stop(); cancel(); n.active.Done() }, nil
+}
 
-	// Close peer connections and shutdown the server
+func (n *net) Close() error {
+	n.closeOnce.Do(func() { n.closeErr = n.closeNetwork() })
+	return n.closeErr
+}
+
+func (n *net) closeNetwork() (err error) {
+	n.lifecycle.Lock()
+	n.closing = true
+	n.cancel()
+	n.lifecycle.Unlock()
+	n.active.Wait()
+	tu.StopGRPCServer(n.rpc)
 	n.server.Lock()
-	defer n.server.Unlock()
 	for _, c := range n.server.conns {
 		if err = c.Close(); err != nil {
 			log.Errorf("error closing connection: %v", err)
 		}
 	}
-	tu.StopGRPCServer(n.rpc)
+	n.server.Unlock()
 
 	var errs []error
 	weakClose := func(name string, c interface{}) {
@@ -314,7 +380,6 @@ func (n *net) Close() (err error) {
 	}
 
 	n.bus.Discard()
-	n.cancel()
 	n.listener.Close()
 	return nil
 }
@@ -465,7 +530,7 @@ func (n *net) AddThread(
 			return
 		}
 
-		if err = n.queueGetLogs.Call(addri.ID, id, func(ctx context.Context, p peer.ID, t thread.ID) error {
+		if err = n.queueGetLogs.Call(addri.ID, id, func(_ context.Context, p peer.ID, t thread.ID) error {
 			return n.updateLogsFromPeer(ctx, p, t)
 		}); err != nil {
 			return
@@ -521,135 +586,179 @@ func (n *net) PullThread(ctx context.Context, id thread.ID, opts ...core.ThreadO
 	return n.pullThread(ctx, id)
 }
 
+type semaPull thread.ID
+
+func (t semaPull) Key() string { return "pull:" + string(t) }
+
 type timestampedRecord struct {
-	record     core.Record
-	counter    int64
-	createtime int64
-	logid      peer.ID
+	id                  cid.Cid
+	counter, createtime int64
+	logid               peer.ID
 }
 
 func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
-	ts := n.semaphores.Get(semaThreadUpdate(tid))
-	ts.Acquire()
-	recs, err := n.pullThreadDeal(tid)
-	ts.Release()
+	ctx, end, err := n.begin(ctx)
 	if err != nil {
 		return err
 	}
-	connector, appConnected := n.getConnector(tid)
-	//遍历所有记录，按时间排序后，逐条处理
-	var tRecords []timestampedRecord
-	for lid, rs := range recs {
-		if appConnected {
-			indexCounter := rs.counter - int64(len(rs.records)) + 1
-			for i, r := range rs.records {
-				block, err := r.GetBlock(ctx, n)
-				if err != nil {
-					return err
-				}
-				event, ok := block.(*cbor.Event)
-				if !ok {
-					event, err = cbor.EventFromNode(block)
-					if err != nil {
-						return fmt.Errorf("invalid event: %w", err)
-					}
-				}
-				header, err := event.GetHeader(ctx, n, nil)
-				if err != nil {
-					return err
-				}
-				body, err := event.GetBody(ctx, n, nil)
-				if err != nil {
-					return err
-				}
-				// store internal blocks locally, record envelope will be added by the caller after successful processing
-				if err = n.AddMany(ctx, []format.Node{event, header, body}); err != nil {
-					return err
-				}
-				tRecord := NewRecord(r, tid, lid)
-				counter := indexCounter + int64(i)
-				createtime, err := connector.GetNetRecordCreateTime(ctx, tRecord)
-				if err != nil {
-					return err
-				}
-
-				tRecords = append(tRecords, timestampedRecord{
-					record:     r,
-					counter:    counter,
-					createtime: createtime,
-					logid:      lid,
-				})
-			}
-		} else {
-			if err = n.putRecords(ctx, tid, lid, rs.records, rs.counter); err != nil {
+	defer end()
+	gate := n.semaphores.Get(semaPull(tid))
+	if err := gate.AcquireContext(ctx); err != nil {
+		return err
+	}
+	defer gate.Release()
+	if app, ok := n.getConnector(tid); ok {
+		if err := app.CheckSyncReady(); err != nil {
+			return err
+		}
+	}
+	offsets, peers, err := n.threadOffsets(tid)
+	if err != nil {
+		return err
+	}
+	if n.threadExternal != nil {
+		loaded, err := n.threadExternal.PreloadThread(ctx, tid)
+		if err != nil {
+			return err
+		}
+		if loaded {
+			offsets, peers, err = n.threadOffsets(tid)
+			if err != nil {
 				return err
 			}
 		}
+		if ext, err := n.threadExternal.GetPeers(ctx, tid); err == nil && len(ext) > 0 {
+			peers = ext
+		}
 	}
-	//按时间排序
-	sort.Slice(tRecords, func(i, j int) bool {
-		return tRecords[i].createtime < tRecords[j].createtime
+	connector, connected := n.getConnector(tid)
+	var ordered []timestampedRecord
+	var tail map[cid.Cid]core.Record
+	times := make(map[peer.ID]int64)
+	expected := make(map[peer.ID]cid.Cid)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := n.server.getRecords(ctx, peers, tid, offsets, n.conf.NetPullingLimit)
+		if err != nil {
+			return err
+		}
+		if err := checkContinuation(expected, page); err != nil {
+			return err
+		}
+
+		more := false
+		for _, rs := range page {
+			if rs.more.Defined() || len(rs.records) >= int(n.conf.NetPullingLimit) {
+				more = true
+				break
+			}
+		}
+		// Most refreshes have a single short page. Keep just that page in
+		// memory to avoid writing and reloading those events twice.
+		if connected && !more {
+			tail = make(map[cid.Cid]core.Record)
+		}
+		for lid, rs := range page {
+			if len(rs.records) == 0 {
+				continue
+			}
+			prev := offsets[lid]
+			for _, r := range rs.records {
+				if !r.PrevID().Equals(prev.ID) {
+					return fmt.Errorf("record page does not extend requested CID: %w", ErrRecordOffset)
+				}
+				if prev.Counter == math.MaxInt64 {
+					return errors.New("log counter overflow")
+				}
+				prev = thread.Head{ID: r.Cid(), Counter: prev.Counter + 1}
+				if connected {
+					// Stage encrypted blocks in the local DAG. Only the reducer can commit
+					// the head. Keep small sort keys, never all pages of decrypted events.
+					if !more {
+						tail[r.Cid()] = r
+					} else if err := n.stageRecord(ctx, r); err != nil {
+						return err
+					}
+					at, err := connector.GetNetRecordCreateTime(ctx, NewRecord(r, tid, lid))
+					if err != nil {
+						return err
+					}
+					// A clock rollback must not apply a child before its own parent.
+					if last, ok := times[lid]; ok && at < last {
+						at = last
+					}
+					times[lid] = at
+					ordered = append(ordered, timestampedRecord{r.Cid(), prev.Counter, at, lid})
+				}
+			}
+			if !connected {
+				if err := n.putRecords(ctx, tid, lid, rs.records, prev.Counter); err != nil {
+					return err
+				}
+			}
+			// Keep the physical page cursor even if a legacy peer reports
+			// its tip counter for every page. The next request always carries CID.
+			offsets[lid] = prev
+		}
+		if !more {
+			break
+		}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.createtime != b.createtime {
+			return a.createtime < b.createtime
+		}
+		return a.logid < b.logid
 	})
-	//逐条处理
-	for _, r := range tRecords {
-		if err = n.putRecords(ctx, tid, r.logid, []core.Record{r.record}, r.counter); err != nil {
+	if len(ordered) == 0 {
+		return ctx.Err()
+	}
+	key, err := n.store.ServiceKey(tid)
+	if err != nil {
+		return err
+	}
+	for _, item := range ordered {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r := tail[item.id]
+		if r == nil {
+			r, err = n.localRecord(ctx, item.id, key)
+			if err != nil {
+				return err
+			}
+		}
+		if err = n.putRecords(ctx, tid, item.logid, []core.Record{r}, item.counter); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// pullThread for the new records. This method is thread-safe.
-func (n *net) pullThreadDeal(tid thread.ID) (map[peer.ID]peerRecords, error) {
-	offsets, peers, err := n.threadOffsets(tid)
+func (n *net) stageRecord(ctx context.Context, r core.Record) error {
+	block, err := r.GetBlock(ctx, n)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if n.threadExternal != nil { //通过外部方式确定备份节点的位置
-		//预下载记录处理,一般由外部直接通过文件解析方式更新数据库到对应的状态,这样节省网络传输与日志回溯的时间
-		if dealFlag, err := n.threadExternal.PreloadThread(n.ctx, tid); err == nil { //
-			if dealFlag { //回调已经处理过,offsets已经更新
-				offsets, peers, err = n.threadOffsets(tid)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		if extPeers, err := n.threadExternal.GetPeers(n.ctx, tid); err == nil && len(extPeers) > 0 {
-			peers = extPeers
-		}
-	}
-	pulledRecs := make(map[peer.ID]peerRecords)
-	for {
-		// Pull from peers
-		recs, err := n.server.getRecords(peers, tid, offsets, n.conf.NetPullingLimit)
+	event, ok := block.(*cbor.Event)
+	if !ok {
+		event, err = cbor.EventFromNode(block)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		continueFlag := false
-		for lid, rs := range recs {
-			if len(rs.records) > 0 {
-				records := append(pulledRecs[lid].records, rs.records...)
-				pulledRecs[lid] = peerRecords{
-					records: records,
-					counter: rs.counter,
-				}
-				record := rs.records[len(rs.records)-1]
-				offsets[lid] = thread.Head{
-					ID:      record.Cid(),
-					Counter: rs.counter,
-				}
-				if len(rs.records) >= int(n.conf.NetPullingLimit) {
-					continueFlag = true
-				}
-			}
-		}
-		if !continueFlag {
-			break
-		}
-
 	}
-	return pulledRecs, nil
+	header, err := event.GetHeader(ctx, n, nil)
+	if err != nil {
+		return err
+	}
+	body, err := event.GetBody(ctx, n, nil)
+	if err != nil {
+		return err
+	}
+	return n.AddMany(ctx, []format.Node{event, header, body, r})
 }
 
 func (n *net) DeleteThread(ctx context.Context, id thread.ID, opts ...core.ThreadOption) error {
@@ -665,13 +774,19 @@ func (n *net) DeleteThread(ctx context.Context, id thread.ID, opts ...core.Threa
 	}
 
 	log.Debugf("deleting thread %s...", id)
-	ts := n.semaphores.Get(semaThreadUpdate(id))
-
-	// Must block in case the thread is being pulled
-	ts.Acquire()
-	err := n.deleteThread(ctx, id)
-	ts.Release()
-
+	ctx, end, err := n.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
+	for _, key := range []util.SemaphoreKey{semaPull(id), semaRecordApply(id), semaThreadUpdate(id)} {
+		sem := n.semaphores.Get(key)
+		if err := sem.AcquireContext(ctx); err != nil {
+			return err
+		}
+		defer sem.Release()
+	}
+	err = n.deleteThread(ctx, id)
 	return err
 }
 
@@ -869,29 +984,66 @@ func (n *net) CreateRecord(
 		}
 	}
 
-	lg, err := n.getOrCreateLog(id, identity)
+	ctx, end, err := n.begin(ctx)
 	if err != nil {
-		return
+		return nil, err
 	}
-	r, err := n.newRecord(ctx, id, lg, body, identity)
+	defer end()
+	ts := n.semaphores.Get(semaThreadUpdate(id))
+	if err = ts.AcquireContext(ctx); err != nil {
+		return nil, err
+	}
+	locked := true
+	defer func() {
+		if locked {
+			ts.Release()
+		}
+	}()
+	var lg thread.LogInfo
+	var r core.Record
+	for attempt := 0; attempt < 3; attempt++ {
+		lg, err = n.getOrCreateLog(id, identity)
+		if err != nil {
+			return
+		}
+		r, err = n.newRecord(ctx, id, lg, body, identity)
+		if err != nil {
+			return
+		}
+		tr = NewRecord(r, id, lg.ID)
+		if lg.Head.Counter == math.MaxInt64 {
+			return nil, errors.New("log counter overflow")
+		}
+		head := thread.Head{
+			ID:      tr.Value().Cid(),
+			Counter: lg.Head.Counter + 1,
+		}
+		if args.ApplyRecord != nil {
+			if err = args.ApplyRecord(); err != nil {
+				return nil, err
+			}
+		}
+		err = lstore.CompareAndSwapHead(n.store, id, lg.ID, lg.Head, head)
+		if errors.Is(err, lstore.ErrHeadConflict) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		break
+	}
 	if err != nil {
-		return
-	}
-	tr = NewRecord(r, id, lg.ID)
-	head := thread.Head{
-		ID:      tr.Value().Cid(),
-		Counter: lg.Head.Counter + 1,
-	}
-	if err = n.store.SetHead(id, lg.ID, head); err != nil {
-		return
+		return nil, err
 	}
 
 	//设置loginfo关键记录(counter为10000的倍数的记录）point
-	n.SetThreadLogPoint(id, lg.ID, lg.Head.Counter+1, tr.Value().Cid())
+	n.cacheCommittedRecord(id, lg.ID, r, lg.Head.Counter+1)
 	log.Debugf("created record %s (thread=%s, log=%s)", tr.Value().Cid(), id, lg.ID)
 	if err = n.bus.SendWithTimeout(tr, notifyTimeout); err != nil {
 		return
 	}
+	locked = false
+	ts.Release()
 	if err = n.server.pushRecord(ctx, id, lg.ID, tr.Value(), lg.Head.Counter+1); err != nil {
 		return
 	}
@@ -919,12 +1071,6 @@ func (n *net) AddRecord(
 	}
 	if logpk == nil {
 		return lstore.ErrLogNotFound
-	}
-
-	if knownRecord, err := n.isKnown(ctx, rec.Cid()); err != nil {
-		return err
-	} else if knownRecord {
-		return nil
 	}
 
 	if err = rec.Verify(logpk); err != nil {
@@ -1100,35 +1246,26 @@ func (n *net) PutRecord(ctx context.Context, id thread.ID, lid peer.ID, rec core
 
 // putRecords adds existing records. This method is thread-safe.
 func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs []core.Record, counter int64) error {
+	ctx, end, err := n.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
+	applyLock := n.semaphores.Get(semaRecordApply(tid))
+	if err := applyLock.AcquireContext(ctx); err != nil {
+		return err
+	}
+	defer applyLock.Release()
+	if app, ok := n.getConnector(tid); ok {
+		if err := app.CheckSyncReady(); err != nil {
+			return err
+		}
+	}
 	chain, head, err := n.loadRecords(ctx, tid, lid, recs, counter)
 	if err != nil {
 		return fmt.Errorf("loading records failed: %w", err)
 	} else if len(chain) == 0 {
 		return nil
-	}
-
-	ts := n.semaphores.Get(semaThreadUpdate(tid))
-	ts.Acquire()
-	defer ts.Release()
-
-	// check the head again, as some other process could change the log concurrently
-	if current, err := n.currentHead(tid, lid); err != nil {
-		return fmt.Errorf("fetching head failed: %w", err)
-	} else if !current.ID.Equals(head.ID) {
-		// fast-forward the chain up to the updated head
-		var headReached bool
-		head = current
-		for i := 0; i < len(chain); i++ {
-			if chain[i].Value().Cid().Equals(current.ID) {
-				chain = chain[i+1:]
-				headReached = true
-				break
-			}
-		}
-		if !headReached {
-			// entire chain already processed
-			return nil
-		}
 	}
 
 	var (
@@ -1141,6 +1278,9 @@ func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs [
 	)
 
 	if appConnected {
+		if err := connector.CheckSyncReady(); err != nil {
+			return err
+		}
 		var err error
 		if readKey, err = n.store.ReadKey(tid); err != nil {
 			return err
@@ -1195,39 +1335,73 @@ func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs [
 			}
 		}
 
-		updatedCounter++
-		if err := n.store.SetHead(
-			tid,
-			lid,
-			thread.Head{
-				ID:      record.Value().Cid(),
-				Counter: updatedCounter,
-			}); err != nil {
-			return fmt.Errorf("setting log head failed: %w", err)
+		// A concurrent append may have processed part of this chain.
+		current, err := n.currentHead(tid, lid)
+		if err != nil {
+			return err
 		}
-		//设置loginfo关键记录(counter为10000的倍数的记录）point
-		n.SetThreadLogPoint(tid, lid, updatedCounter, record.Value().Cid())
-		if appConnected {
-			if err := connector.HandleNetRecord(ctx, record); err != nil {
-				// Future improvement notes.
-				// If record handling fails there are two options available:
-				// 1. Just interrupt and return error (current behaviour). Log head remains moved and some events
-				//    from the record possibly won't reach reducers/listeners or even get dispatched.
-				// 2. Rollback log head to the previous record. In this case record handling will be retried until
-				//    success, but reducers must guarantee its idempotence and there is a chance of getting stuck
-				//    with bad event and not making any progress at all.
-				// if strings.HasPrefix(err.Error(), "cant't create already existent instance") { // Skip the current record if it already exists and continue processing subsequent records
-
-				// 	continue
-				// }
-				continue
-				//return fmt.Errorf("handling record failed: %w", err) //继续处理接下来的记录,不报错先
+		if current.ID.Equals(record.Value().Cid()) {
+			head = current
+			updatedCounter = current.Counter
+			continue
+		}
+		if !record.Value().PrevID().Equals(current.ID) {
+			remaining, _, loadErr := n.loadRecords(ctx, tid, lid, []core.Record{record.Value()}, counter)
+			if loadErr != nil {
+				return loadErr
 			}
+			if len(remaining) == 0 {
+				continue
+			}
+			return lstore.ErrHeadConflict
 		}
-
-		// add record envelope to the blockstore, indicating it was successfully processed
+		head = current
+		if head.Counter == math.MaxInt64 {
+			return errors.New("log counter overflow")
+		}
+		updatedCounter = head.Counter + 1
 		if err := n.Add(ctx, record.Value()); err != nil {
 			return fmt.Errorf("adding record to the blockstore failed: %w", err)
+		}
+		acknowledged := false
+		commit := func(apply func() error) error {
+			ts := n.semaphores.Get(semaThreadUpdate(tid))
+			if err := ts.AcquireContext(ctx); err != nil {
+				return err
+			}
+			defer ts.Release()
+			current, err := n.currentHead(tid, lid)
+			if err != nil {
+				return err
+			}
+			if !current.ID.Equals(head.ID) || current.Counter != head.Counter {
+				if current.ID.Equals(record.Value().Cid()) {
+					return nil
+				}
+				return lstore.ErrHeadConflict
+			}
+			if apply != nil {
+				if err := apply(); err != nil {
+					return fmt.Errorf("handling record failed: %w", err)
+				}
+			}
+			if err := lstore.CompareAndSwapHead(n.store, tid, lid, head, thread.Head{ID: record.Value().Cid(), Counter: updatedCounter}); err != nil {
+				return fmt.Errorf("setting log head failed: %w", err)
+			}
+			n.cacheCommittedRecord(tid, lid, record.Value(), updatedCounter)
+			acknowledged = true
+			return nil
+		}
+		if appConnected {
+			err = connector.HandleNetRecordWithCommit(ctx, record, commit)
+		} else {
+			err = commit(nil)
+		}
+		if err != nil {
+			return err
+		}
+		if !acknowledged {
+			continue
 		}
 
 		// Generally broadcasting should not block for too long, i.e. we have to run it
@@ -1257,56 +1431,88 @@ func (n *net) loadRecords(
 		return nil, thread.HeadUndef, err
 	}
 
-	// check if the last record was already loaded and processed
-	var last = recs[len(recs)-1]
-	// if we don't have the counter (but have some recs) then we were communicating with old version peer
-	if counter == thread.CounterUndef {
-		if exist, err := n.isKnown(ctx, last.Cid()); err != nil {
-			return nil, thread.HeadUndef, err
-		} else if exist || !last.Cid().Defined() {
-			return nil, thread.HeadUndef, nil
-		}
-	} else if counter <= head.Counter {
+	supplied := make(map[cid.Cid]core.Record, len(recs))
+	for _, record := range recs {
+		supplied[record.Cid()] = record
+	}
+	last := recs[len(recs)-1]
+	if last.Cid().Equals(head.ID) || (head.ID.Defined() && !last.PrevID().Equals(head.ID) && n.knownAncestor(ctx, tid, lid, last.Cid())) {
 		return nil, head, nil
 	}
-
-	var (
-		chain    = make([]core.Record, 0, len(recs))
-		complete bool
-	)
-
-	for i := len(recs) - 1; i >= 0; i-- {
-		var next = recs[i]
-		if c := next.Cid(); !c.Defined() || c.Equals(head.ID) {
-			complete = true
-			break
-		}
-		chain = append(chain, next)
+	logpk, err := n.store.PubKey(tid, lid)
+	if err != nil {
+		return nil, head, err
 	}
-
-	if !complete {
-		// bridge the gap between the last provided record and current head
-		var c = chain[len(chain)-1].PrevID()
-		for c.Defined() {
-			if c.Equals(head.ID) {
-				break
-			}
-
-			r, err := n.getRecord(ctx, tid, c)
+	if logpk == nil {
+		return nil, head, lstore.ErrLogNotFound
+	}
+	chain := make([]core.Record, 0, len(recs))
+	seen := make(map[cid.Cid]struct{})
+	// Legacy retransmits lack forward indexes. Prove membership locally
+	// before trying to fetch parents of an already acknowledged record.
+	if head.ID.Defined() && !recs[0].PrevID().Equals(head.ID) {
+		if present, err := n.bstore.Has(ctx, last.Cid()); err != nil {
+			return nil, head, err
+		} else if present {
+			sk, err := n.store.ServiceKey(tid)
 			if err != nil {
 				return nil, head, err
 			}
-
-			chain = append(chain, r)
-			c = r.PrevID()
+			cursor := head.ID
+			for i := 0; i < 5000 && cursor.Defined(); i++ {
+				if err := ctx.Err(); err != nil {
+					return nil, head, err
+				}
+				r, err := n.localRecord(ctx, cursor, sk)
+				if err != nil {
+					break
+				}
+				cursor = r.PrevID()
+				if cursor.Equals(last.Cid()) {
+					return nil, head, nil
+				}
+			}
 		}
 	}
-
-	if len(chain) == 0 {
-		// fast path
-		return nil, head, nil
+	missing := 0
+	var fetch context.Context
+	cursor := last.Cid()
+	for cursor.Defined() && !cursor.Equals(head.ID) {
+		if err := ctx.Err(); err != nil {
+			return nil, head, err
+		}
+		if _, exists := seen[cursor]; exists {
+			return nil, head, errors.New("record chain contains a cycle")
+		}
+		seen[cursor] = struct{}{}
+		record, ok := supplied[cursor]
+		if !ok {
+			missing++
+			if missing > 5000 {
+				return nil, head, errors.New("missing parent limit reached; pull thread pages")
+			}
+			if fetch == nil {
+				var cancel context.CancelFunc
+				fetch, cancel = context.WithTimeout(ctx, PullTimeout)
+				defer cancel()
+			}
+			record, err = n.getRecord(fetch, tid, cursor)
+			if err != nil {
+				return nil, head, err
+			}
+		}
+		if !record.Cid().Equals(cursor) {
+			return nil, head, errors.New("record CID does not match its parent link")
+		}
+		if err = record.Verify(logpk); err != nil {
+			return nil, head, err
+		}
+		chain = append(chain, record)
+		cursor = record.PrevID()
 	}
-
+	if head.ID.Defined() && !cursor.Equals(head.ID) {
+		return nil, head, errors.New("record chain does not extend acknowledged head")
+	}
 	tRecords := make([]core.ThreadRecord, 0, len(chain))
 	for i := len(chain) - 1; i >= 0; i-- {
 		var r = chain[i]
@@ -1405,70 +1611,6 @@ func (n *net) newRecord(
 // getPrivKey returns the host's private key.
 func (n *net) getPrivKey() crypto.PrivKey {
 	return n.host.Peerstore().PrivKey(n.host.ID())
-}
-
-// getLocalRecords returns local records from the given thread that are ahead of
-// offset but not farther than limit.
-// It is possible to reach limit before offset, meaning that the caller
-// will be responsible for the remaining traversal.
-func (n *net) getLocalRecords(
-	ctx context.Context,
-	id thread.ID,
-	lid peer.ID,
-	offset cid.Cid,
-	limit int,
-	counter int64,
-) ([]core.Record, error) {
-	lg, err := n.store.GetLog(id, lid)
-	if err != nil {
-		return nil, err
-	}
-	if lg.Head.Counter <= counter {
-		return []core.Record{}, nil
-	}
-	sk, err := n.store.ServiceKey(id)
-	if err != nil {
-		return nil, err
-	}
-	if sk == nil {
-		return nil, fmt.Errorf("a service-key is required to get records")
-	}
-
-	var (
-		cursor      = lg.Head.ID
-		recs        []core.Record
-		diffCounter = lg.Head.Counter - counter
-	)
-	// traverse the log until we reach the limit or offset
-	if lg.Head.Counter > counter+int64(limit)+10000 { //If the counter at the offset location plus the limit, the counter with the head exceeds 10,000, set the cursor to the counter at the offset location plus the limit, which is the nearest 10,000-level counter.
-		var pointCounter int64
-		cursor, pointCounter, err = n.GetThreadLogPoint(id, lid, counter+int64(limit))
-		if err != nil {
-			cursor = lg.Head.ID
-			diffCounter = lg.Head.Counter - counter + 1 //+1 because it needs to include the record where the offset is located
-		} else {
-			diffCounter = pointCounter - counter + 1 //+1 because it needs to include the record where the offset is located
-		}
-
-	}
-	recsLen := 0
-	for recsLen < int(diffCounter) { //Take at most diff counter records
-		if !cursor.Defined() || cursor.String() == offset.String() {
-			break
-		}
-		r, err := cbor.GetRecord(ctx, n, cursor, sk) // Important invariant: heads are always in blockstore
-		if err != nil {
-			// return records fetched so far
-			return recs, err
-		}
-		recs = append([]core.Record{r}, recs...)
-		recsLen++
-		cursor = r.PrevID()
-	}
-	if recsLen > limit { //If the number of records obtained is greater than the limit, limit records will be intercepted before interception.
-		recs = recs[:limit]
-	}
-	return recs, nil
 }
 
 // deleteRecord remove a record from the dag service.
@@ -1656,8 +1798,15 @@ func (n *net) createExternalLogsIfNotExist(
 	tid thread.ID,
 	lis []thread.LogInfo,
 ) error {
+	ctx, end, err := n.begin(n.ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
 	ts := n.semaphores.Get(semaThreadUpdate(tid))
-	ts.Acquire()
+	if err := ts.AcquireContext(ctx); err != nil {
+		return err
+	}
 	defer ts.Release()
 
 	for _, li := range lis {
@@ -1666,7 +1815,12 @@ func (n *net) createExternalLogsIfNotExist(
 		} else if len(currHeads) == 0 {
 			li.Head = thread.HeadUndef
 			if err = n.Store().AddLog(tid, li); err != nil {
-				return err
+				if !errors.Is(err, lstore.ErrLogExists) {
+					return err
+				}
+				if err = lstore.CompareAndSwapHead(n.store, tid, li.ID, thread.HeadUndef, li.Head); err != nil && !errors.Is(err, lstore.ErrHeadConflict) {
+					return err
+				}
 			}
 		} else {
 			// update log addresses
@@ -1682,8 +1836,15 @@ func (n *net) createExternalLogsIfNotExistForPreload(
 	tid thread.ID,
 	lis []thread.LogInfo,
 ) error {
+	ctx, end, err := n.begin(n.ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
 	ts := n.semaphores.Get(semaThreadUpdate(tid))
-	ts.Acquire()
+	if err := ts.AcquireContext(ctx); err != nil {
+		return err
+	}
 	defer ts.Release()
 
 	for _, li := range lis {
@@ -1691,7 +1852,12 @@ func (n *net) createExternalLogsIfNotExistForPreload(
 			return err
 		} else if len(currHeads) == 0 {
 			if err = n.Store().AddLog(tid, li); err != nil {
-				return err
+				if !errors.Is(err, lstore.ErrLogExists) {
+					return err
+				}
+				if err = lstore.CompareAndSwapHead(n.store, tid, li.ID, thread.HeadUndef, li.Head); err != nil && !errors.Is(err, lstore.ErrHeadConflict) {
+					return err
+				}
 			}
 		} else {
 			// update log addresses
@@ -1760,38 +1926,75 @@ func (n *net) ensureUniqueLog(id thread.ID, key crypto.Key, identity thread.PubK
 
 // updateRecordsFromPeer fetches new logs & records from the peer and adds them in the local peer store.
 func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread.ID) error {
-	offsets, _, err := n.threadOffsets(tid)
+	ctx, end, err := n.begin(ctx)
 	if err != nil {
-		return fmt.Errorf("getting offsets for thread %s failed: %w", tid, err)
+		return err
 	}
-	req, sk, err := n.server.buildGetRecordsRequest(tid, offsets, n.conf.NetPullingLimit)
-	if err != nil {
-		return fmt.Errorf("building GetRecords request for thread %s failed: %w", tid, err)
+	defer end()
+	gate := n.semaphores.Get(semaPull(tid))
+	if err := gate.AcquireContext(ctx); err != nil {
+		return err
 	}
-	recs, err := n.server.getRecordsFromPeer(ctx, tid, pid, req, sk)
-	if err != nil {
-		return fmt.Errorf("getting records for thread %s from %s failed: %w", tid, pid, err)
-	}
-	for lid, rs := range recs {
-		if err = n.putRecords(ctx, tid, lid, rs.records, rs.counter); err != nil {
-			return fmt.Errorf("putting records from log %s (thread %s) failed: %w", lid, tid, err)
-		}
-	}
-	for lid, rs := range recs {
-		head, err := n.currentHead(tid, lid)
-		if err == nil {
-			if head.Counter <= rs.counter && len(rs.records) == int(n.conf.NetPullingLimit) {
-				// If we got the max number of records, there might be more
-				return n.updateRecordsFromPeer(ctx, pid, tid)
+	defer gate.Release()
+	expected := make(map[peer.ID]cid.Cid)
+	for {
+		if app, ok := n.getConnector(tid); ok {
+			if err := app.CheckSyncReady(); err != nil {
+				return err
 			}
 		}
-	}
+		offsets, _, err := n.threadOffsets(tid)
+		if err != nil {
+			return fmt.Errorf("getting offsets for thread %s failed: %w", tid, err)
+		}
+		req, sk, err := n.server.buildGetRecordsRequest(tid, offsets, n.conf.NetPullingLimit)
+		if err != nil {
+			return err
+		}
+		recs, err := n.server.getRecordsFromPeer(ctx, tid, pid, req, sk)
+		if err != nil {
+			return err
+		}
+		if err := checkContinuation(expected, recs); err != nil {
+			return err
+		}
 
-	return nil
+		more := false
+		for lid, rs := range recs {
+			if len(rs.records) == 0 {
+				continue
+			}
+			last := rs.records[len(rs.records)-1].Cid()
+			if last.Equals(offsets[lid].ID) {
+				return errors.New("peer returned a record page without progress")
+			}
+			if err := n.putRecords(ctx, tid, lid, rs.records, rs.counter); err != nil {
+				return err
+			}
+			after, err := n.currentHead(tid, lid)
+			if err != nil {
+				return err
+			}
+			if after.ID.Equals(offsets[lid].ID) {
+				return errors.New("peer page did not advance local head")
+			}
+			if rs.more.Defined() || len(rs.records) >= int(n.conf.NetPullingLimit) {
+				more = true
+			}
+		}
+		if !more {
+			return nil
+		}
+	}
 }
 
 // updateLogsFromPeer gets new logs information from the peer and adds it in the local peer store.
 func (n *net) updateLogsFromPeer(ctx context.Context, pid peer.ID, tid thread.ID) error {
+	ctx, end, err := n.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
 	lgs, err := n.server.getLogs(ctx, tid, pid)
 	if err != nil {
 		return err
@@ -1831,18 +2034,7 @@ func (n *net) threadOffsets(tid thread.ID) (map[peer.ID]thread.Head, []peer.ID, 
 		addrs   []ma.Multiaddr
 	)
 	for _, lg := range info.Logs {
-		var has bool
-		if lg.Head.ID.Defined() {
-			has, err = n.isKnown(context.Background(), lg.Head.ID)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if has {
-			offsets[lg.ID] = lg.Head
-		} else {
-			offsets[lg.ID] = thread.HeadUndef
-		}
+		offsets[lg.ID] = lg.Head
 		addrs = append(addrs, lg.Addrs...)
 	}
 	peers, err := n.uniquePeers(addrs)
@@ -1854,7 +2046,7 @@ func (n *net) threadOffsets(tid thread.ID) (map[peer.ID]thread.Head, []peer.ID, 
 
 // Set the key node to be recorded in the thread's log. If the incoming counter is a multiple of 10000, the key node will be recorded, otherwise it will not be recorded.
 func (n *net) SetThreadLogPoint(tid thread.ID, lid peer.ID, counter int64, rcid cid.Cid) (err error) {
-	if counter%10000 != 0 {
+	if counter <= 0 || counter%recordPointInterval != 0 {
 		return
 	}
 	//构造关键节点的记录的key
@@ -1866,7 +2058,10 @@ func (n *net) SetThreadLogPoint(tid thread.ID, lid peer.ID, counter int64, rcid 
 // Get the key nodes recorded in the thread's log, and return the key nodes that are the nearest multiple of 10,000 on counter.
 func (n *net) GetThreadLogPoint(tid thread.ID, lid peer.ID, counter int64) (rcid cid.Cid, pointCounter int64, err error) {
 	//向上找最近的10000倍数
-	pointCounter = (counter/10000 + 1) * 10000
+	if counter < 0 || counter >= math.MaxInt64/recordPointInterval*recordPointInterval {
+		return cid.Undef, 0, errors.New("invalid checkpoint counter")
+	}
+	pointCounter = (counter/recordPointInterval + 1) * recordPointInterval
 	//构造关键节点的记录的key
 	key := fmt.Sprintf("%s/%d", lid.String(), pointCounter)
 	data, err := n.store.GetBytes(tid, key)
@@ -1905,6 +2100,34 @@ func (n *net) Exchange(ctx context.Context, tid thread.ID) error {
 		go func(pId peer.ID) {
 			n.server.exchangeEdges(n.ctx, pId, []thread.ID{tid})
 		}(pid)
+	}
+	return nil
+}
+
+// Retain a promised tip until a subsequent page contains it. A shorter
+// reply from a lagging backup must not make a partial pull look complete.
+func checkContinuation(expected map[peer.ID]cid.Cid, page map[peer.ID]peerRecords) error {
+	for lid, tip := range expected {
+		rs := page[lid]
+		if len(rs.records) == 0 {
+			return errors.New("missing continuation of advertised log")
+		}
+		for _, r := range rs.records {
+			if r.Cid().Equals(tip) {
+				delete(expected, lid)
+				break
+			}
+		}
+		if _, missing := expected[lid]; missing && !rs.more.Defined() {
+			return errors.New("record page stopped before advertised head")
+		}
+	}
+	for lid, rs := range page {
+		if rs.more.Defined() {
+			if _, waiting := expected[lid]; !waiting {
+				expected[lid] = rs.more
+			}
+		}
 	}
 	return nil
 }

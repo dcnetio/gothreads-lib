@@ -271,7 +271,7 @@ func (l *lstore) SetHeads(tid thread.ID, lid peer.ID, heads []thread.Head) error
 }
 
 func (l *lstore) Heads(tid thread.ID, lid peer.ID) ([]thread.Head, error) {
-	return l.inMem.Heads(tid, lid)
+	return l.persist.Heads(tid, lid)
 }
 
 func (l *lstore) ClearHeads(tid thread.ID, lid peer.ID) error {
@@ -282,7 +282,7 @@ func (l *lstore) ClearHeads(tid thread.ID, lid peer.ID) error {
 }
 
 func (l *lstore) HeadsEdge(tid thread.ID) (uint64, error) {
-	return l.inMem.HeadsEdge(tid)
+	return l.persist.HeadsEdge(tid)
 }
 
 func (l *lstore) Threads() (thread.IDSlice, error) {
@@ -297,7 +297,7 @@ func (l *lstore) AddThread(info thread.Info) error {
 }
 
 func (l *lstore) GetThread(tid thread.ID) (thread.Info, error) {
-	return l.inMem.GetThread(tid)
+	return l.persist.GetThread(tid)
 }
 
 func (l *lstore) DeleteThread(tid thread.ID) error {
@@ -315,11 +315,11 @@ func (l *lstore) AddLog(tid thread.ID, info thread.LogInfo) error {
 }
 
 func (l *lstore) GetLog(tid thread.ID, lid peer.ID) (thread.LogInfo, error) {
-	return l.inMem.GetLog(tid, lid)
+	return l.persist.GetLog(tid, lid)
 }
 
 func (l *lstore) GetManagedLogs(tid thread.ID) ([]thread.LogInfo, error) {
-	return l.inMem.GetManagedLogs(tid)
+	return l.persist.GetManagedLogs(tid)
 }
 
 func (l *lstore) DeleteLog(tid thread.ID, lid peer.ID) error {
@@ -363,7 +363,7 @@ func (l *lstore) RestoreAddrs(dump core.DumpAddrBook) error {
 }
 
 func (l *lstore) DumpHeads() (core.DumpHeadBook, error) {
-	return l.inMem.DumpHeads()
+	return l.persist.DumpHeads()
 }
 
 func (l *lstore) RestoreHeads(dump core.DumpHeadBook) error {
@@ -371,4 +371,15 @@ func (l *lstore) RestoreHeads(dump core.DumpHeadBook) error {
 		return err
 	}
 	return l.inMem.RestoreHeads(dump)
+}
+
+func (l *lstore) CompareAndSwapHead(t thread.ID, p peer.ID, expected, next thread.Head) error {
+	if err := core.CompareAndSwapHead(l.persist, t, p, expected, next); err != nil {
+		return err
+	}
+	heads, err := l.persist.Heads(t, p)
+	if err != nil {
+		return err
+	}
+	return l.inMem.SetHeads(t, p, heads)
 }

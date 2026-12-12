@@ -12,6 +12,7 @@ import (
 	"io"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alecthomas/jsonschema"
@@ -84,10 +85,11 @@ type DB struct {
 	dispatcher *dispatcher
 	eventcodec core.EventCodec
 
-	lock        sync.RWMutex
-	txnlock     sync.RWMutex
-	collections map[string]*Collection
-	closed      bool
+	lock            sync.RWMutex
+	txnlock         sync.RWMutex
+	collections     map[string]*Collection
+	closed          bool
+	snapshotPending atomic.Bool
 
 	localEventsBus      *app.LocalEventsBus
 	stateChangedNotifee *stateChangedNotifee
@@ -198,6 +200,11 @@ func newDB(s kt.TxnDatastoreExtended, n app.Net, id thread.ID, opts *NewOptions)
 		localEventsBus:      app.NewLocalEventsBus(),
 		stateChangedNotifee: &stateChangedNotifee{},
 	}
+	pending, err := s.Has(context.Background(), snapshotPendingKey)
+	if err != nil {
+		return nil, err
+	}
+	d.snapshotPending.Store(pending)
 	if err := d.loadName(); err != nil {
 		return nil, err
 	}
@@ -222,6 +229,9 @@ func newDB(s kt.TxnDatastoreExtended, n app.Net, id thread.ID, opts *NewOptions)
 	d.connector = connector
 
 	for _, cc := range opts.Collections {
+		if d.GetCollection(cc.Name) != nil {
+			continue
+		}
 		if _, err := d.NewCollection(cc); err != nil {
 			return nil, err
 		}
@@ -540,10 +550,12 @@ func (d *DB) DeleteCollection(name string, opts ...Option) error {
 
 func (d *DB) Close() error {
 	log.Debugf("closing %s", d.name)
-	d.lock.Lock()
-	defer d.lock.Unlock()
+	// Transactions call GetCollection while maintaining indexes. Always
+	// acquire txnlock before lock, including during shutdown.
 	d.txnlock.Lock()
 	defer d.txnlock.Unlock()
+	d.lock.Lock()
+	defer d.lock.Unlock()
 
 	if d.closed {
 		return nil
@@ -655,7 +667,9 @@ func (d *DB) ValidateNetRecordBody(_ context.Context, body format.Node, identity
 		return nil
 	}
 	for _, e := range events {
+		d.lock.RLock()
 		c, ok := d.collections[e.Collection()]
+		d.lock.RUnlock()
 		if !ok {
 			return ErrCollectionNotFound
 		}
@@ -670,7 +684,25 @@ func parseJSON(vm *goja.Runtime, val []byte) (goja.Value, error) {
 	return vm.RunString(fmt.Sprintf("JSON.parse(`%s`);", string(val)))
 }
 
+// CheckSyncReady keeps background pulls and pushed records out until both
+// snapshot rows and their matching log heads are installed.
+func (d *DB) CheckSyncReady() error {
+	if d.snapshotPending.Load() {
+		return ErrSnapshotPending
+	}
+	return nil
+}
+
 func (d *DB) HandleNetRecord(ctx context.Context, rec net.ThreadRecord, key thread.Key) error {
+	return d.HandleNetRecordWithCommit(ctx, rec, key, func(apply func() error) error { return apply() })
+}
+
+// HandleNetRecordWithCommit preserves the DB-to-network lock order used by
+// local writers and keeps snapshot readers outside the application/head gap.
+func (d *DB) HandleNetRecordWithCommit(ctx context.Context, rec net.ThreadRecord, key thread.Key, commit func(func() error) error) error {
+	if err := d.CheckSyncReady(); err != nil {
+		return err
+	}
 	event, err := threadcbor.EventFromRecord(ctx, d.connector.Net, rec.Value())
 	if err != nil {
 		block, err := d.getBlockWithRetry(ctx, rec.Value())
@@ -691,7 +723,15 @@ func (d *DB) HandleNetRecord(ctx context.Context, rec net.ThreadRecord, key thre
 		return fmt.Errorf("error when unmarshaling event from bytes: %v", err)
 	}
 	log.Debugf("dispatching new record: %s/%s", rec.ThreadID(), rec.LogID())
-	return d.dispatch(events)
+	d.txnlock.Lock()
+	defer d.txnlock.Unlock()
+	if d.closed {
+		return ErrDBClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return commit(func() error { return d.dispatcher.Dispatch(events) })
 }
 
 func (d *DB) GetNetRecordCreateTime(ctx context.Context, rec net.ThreadRecord, key thread.Key) (int64, error) {
@@ -742,19 +782,6 @@ func (d *DB) getBlockWithRetry(ctx context.Context, rec net.Record) (format.Node
 	return nil, err
 }
 
-// dispatch applies external events to the db. This function guarantee
-// no interference with registered collection states, and viceversa.
-func (d *DB) dispatch(events []core.Event) error {
-	log.Debugf("dispatching events in %s", d.name)
-	d.txnlock.Lock()
-	defer d.txnlock.Unlock()
-	if err := d.dispatcher.Dispatch(events); err != nil {
-		return err
-	}
-	log.Debugf("dispatched events in %s", d.name)
-	return nil
-}
-
 func (d *DB) readTxn(c *Collection, f func(txn *Txn) error, opts ...TxnOption) error {
 	log.Debugf("starting read txn in %s", d.name)
 	d.txnlock.RLock()
@@ -774,9 +801,15 @@ func (d *DB) readTxn(c *Collection, f func(txn *Txn) error, opts ...TxnOption) e
 }
 
 func (d *DB) writeTxn(c *Collection, f func(txn *Txn) error, opts ...TxnOption) error {
+	if err := d.CheckSyncReady(); err != nil {
+		return err
+	}
 	log.Debugf("starting write txn in %s", d.name)
 	d.txnlock.Lock()
 	defer d.txnlock.Unlock()
+	if d.closed {
+		return ErrDBClosed
+	}
 
 	args := &TxnOptions{}
 	for _, opt := range opts {

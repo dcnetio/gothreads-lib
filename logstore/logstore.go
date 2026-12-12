@@ -234,7 +234,7 @@ func (ls *logstore) AddLog(id thread.ID, lg thread.LogInfo) error {
 		return err
 	}
 	if lg.Head.ID.Defined() {
-		if err = ls.SetHead(id, lg.ID, lg.Head); err != nil {
+		if err = core.CompareAndSwapHead(ls.HeadBook, id, lg.ID, thread.HeadUndef, lg.Head); err != nil {
 			return err
 		}
 	}
@@ -327,4 +327,8 @@ func (ls *logstore) DeleteLog(id thread.ID, lid peer.ID) (err error) {
 		return
 	}
 	return nil
+}
+
+func (ls *logstore) CompareAndSwapHead(t thread.ID, p peer.ID, expected, next thread.Head) error {
+	return core.CompareAndSwapHead(ls.HeadBook, t, p, expected, next)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/dcnetio/gothreads-lib/cbor"
@@ -18,6 +19,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -163,6 +165,9 @@ func (s *server) GetRecords(ctx context.Context, req *pb.GetRecordsRequest) (*pb
 
 	reqd := make(map[peer.ID]*pb.GetRecordsRequest_Body_LogEntry)
 	for _, l := range req.Body.Logs {
+		if l == nil || l.LogID == nil {
+			return nil, status.Error(codes.InvalidArgument, "invalid log entry")
+		}
 		reqd[l.LogID.ID] = l
 	}
 	info, err := s.net.store.GetThread(req.Body.ThreadID.ID)
@@ -173,69 +178,73 @@ func (s *server) GetRecords(ctx context.Context, req *pb.GetRecordsRequest) (*pb
 	}
 	pbrecs.Logs = make([]*pb.GetRecordsReply_LogEntry, 0, len(info.Logs))
 
-	var (
-		mx sync.Mutex
-		wg sync.WaitGroup
-	)
-
+	var mx sync.Mutex
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(8)
 	for _, lg := range info.Logs {
-		var (
-			offset  cid.Cid
-			limit   int
-			counter int64
-			pblg    = logToProto(lg)
-		)
-		if opts, ok := reqd[lg.ID]; ok {
-			offset = opts.Offset.Cid
-			counter = opts.Counter
-			limit = int(opts.Limit)
-		} else {
-			offset = cid.Undef
-			limit = int(s.net.conf.NetPullingLimit)
-			counter = thread.CounterUndef
+		if work.Err() != nil {
+			break
 		}
-
-		wg.Add(1)
-		go func(tid thread.ID, lid peer.ID, off cid.Cid, lim int) {
-			defer wg.Done()
-			// if we don't have records in the log then skipping it
-			if pblg.Counter == thread.CounterUndef {
-				return
+		if !lg.Head.ID.Defined() {
+			continue
+		}
+		var offset cid.Cid
+		var counter int64
+		limit := int(s.net.conf.NetPullingLimit)
+		if entry := reqd[lg.ID]; entry != nil {
+			if entry.Offset != nil {
+				offset = entry.Offset.Cid
 			}
-
-			recs, err := s.net.getLocalRecords(ctx, tid, lid, off, lim, counter)
-			if err != nil {
-				log.Errorf("getting local records (thread %s, log %s): %v", tid, lid, err)
+			counter = entry.Counter
+			if entry.Limit != 0 {
+				limit = int(entry.Limit)
 			}
-			pblg.Counter = counter + int64(len(recs))
-			var prs = make([]*pb.Log_Record, 0, len(recs))
+		}
+		if offset.Equals(lg.Head.ID) {
+			continue
+		}
+		group.Go(func() error {
+			select {
+			case s.net.readers <- struct{}{}:
+			case <-work.Done():
+				return work.Err()
+			}
+			recs, err := s.net.readRecordPage(work, info.ID, lg.ID, offset, limit, &counter)
+			<-s.net.readers
+			if err != nil || len(recs) == 0 {
+				return err
+			}
+			if counter < 0 || counter > math.MaxInt64-int64(len(recs)) {
+				return errors.New("invalid page counter")
+			}
+			wire := logToProto(lg)
+			wire.Counter = counter + int64(len(recs))
+			prs := make([]*pb.Log_Record, 0, len(recs))
 			for _, r := range recs {
-				pr, err := cbor.RecordToProto(ctx, s.net, r)
+				if err := work.Err(); err != nil {
+					return err
+				}
+				pr, err := cbor.RecordToProto(work, s.net, r)
 				if err != nil {
-					log.Errorf("constructing proto-record %s (thread %s, log %s): %v", r.Cid(), tid, lid, err)
-					break
+					return err
 				}
 				prs = append(prs, pr)
 			}
-
-			if len(prs) == 0 {
-				// do not include logs with no records in reply
-				return
-			}
-
 			mx.Lock()
-			pbrecs.Logs = append(pbrecs.Logs, &pb.GetRecordsReply_LogEntry{
-				LogID:   &pb.ProtoPeerID{ID: lid},
-				Records: prs,
-				Log:     pblg,
-			})
+			pbrecs.Logs = append(pbrecs.Logs, &pb.GetRecordsReply_LogEntry{LogID: wire.ID, Records: prs, Log: wire})
 			mx.Unlock()
-
-			log.Debugf("sending %d records in log %s-%s to %s inCounter %d   outCounter %d", len(recs), req.Body.ThreadID.ID.String(), lid, pid, counter, pblg.Counter)
-		}(req.Body.ThreadID.ID, lg.ID, offset, limit)
+			return nil
+		})
 	}
-
-	wg.Wait()
+	if err := group.Wait(); err != nil {
+		if errors.Is(err, ErrRecordScanBudget) {
+			return nil, status.Error(codes.ResourceExhausted, err.Error())
+		}
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return pbrecs, nil
 }
 
@@ -359,6 +368,12 @@ func (s *server) checkServiceKey(id thread.ID, k *pb.ProtoKey) error {
 func (s *server) headsChanged(req *pb.GetRecordsRequest) (bool, error) {
 	var reqHeads = make([]util.LogHead, len(req.Body.Logs))
 	for i, l := range req.Body.GetLogs() {
+		if l == nil || l.LogID == nil {
+			return false, status.Error(codes.InvalidArgument, "invalid log entry")
+		}
+		if l.Offset == nil || l.Counter == 0 && l.Offset.Cid.Defined() {
+			return true, nil
+		}
 		reqHeads[i] = util.LogHead{
 			Head: thread.Head{
 				ID:      l.Offset.Cid,

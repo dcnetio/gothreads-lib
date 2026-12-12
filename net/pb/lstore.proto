@@ -26,6 +26,9 @@ message AddrBookRecord {
 
 		// The original TTL of this address.
 		int64 ttl = 3;
+
+		// Fractional part of expiry. Absent on legacy whole-second entries.
+		int32 expiryNanos = 4;
 	}
 }
 

@@ -254,3 +254,35 @@ type (
 		}
 	}
 )
+
+// ErrHeadConflict indicates that a log changed after its head was read.
+var ErrHeadConflict = errors.New("log head changed concurrently")
+
+// AtomicHeadBook conditionally replaces a single log head, checking CID and counter.
+// Persistent implementations must perform the check and write in one transaction.
+type AtomicHeadBook interface {
+	CompareAndSwapHead(thread.ID, peer.ID, thread.Head, thread.Head) error
+}
+
+// CompareAndSwapHead uses atomic storage when supported. The fallback requires
+// callers to serialize updates, preserving compatibility with custom head books.
+func CompareAndSwapHead(book HeadBook, tid thread.ID, lid peer.ID, expected, next thread.Head) error {
+	if atomic, ok := book.(AtomicHeadBook); ok {
+		return atomic.CompareAndSwapHead(tid, lid, expected, next)
+	}
+	heads, err := book.Heads(tid, lid)
+	if err != nil {
+		return err
+	}
+	current := thread.HeadUndef
+	if len(heads) > 1 {
+		return ErrHeadConflict
+	}
+	if len(heads) == 1 {
+		current = heads[0]
+	}
+	if !current.ID.Equals(expected.ID) || current.Counter != expected.Counter {
+		return ErrHeadConflict
+	}
+	return book.SetHead(tid, lid, next)
+}

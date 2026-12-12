@@ -152,8 +152,12 @@ func (c *Connector) Token() net.Token {
 }
 
 // CreateNetRecord calls net.CreateRecord while supplying thread ID and API token.
-func (c *Connector) CreateNetRecord(ctx context.Context, body format.Node, token thread.Token) (net.ThreadRecord, error) {
-	return c.Net.CreateRecord(ctx, c.threadID, body, net.WithThreadToken(token), net.WithAPIToken(c.token))
+func (c *Connector) CreateNetRecord(ctx context.Context, body format.Node, token thread.Token, apply ...func() error) (net.ThreadRecord, error) {
+	opts := []net.ThreadOption{net.WithThreadToken(token), net.WithAPIToken(c.token)}
+	if len(apply) > 0 {
+		opts = append(opts, func(args *net.ThreadOptions) { args.ApplyRecord = apply[0] })
+	}
+	return c.Net.CreateRecord(ctx, c.threadID, body, opts...)
 }
 
 // Validate thread token against the net host.
@@ -172,7 +176,26 @@ func (c *Connector) HandleNetRecord(ctx context.Context, rec net.ThreadRecord) e
 	return c.app.HandleNetRecord(ctx, rec, c.threadKey)
 }
 
+// HandleNetRecordWithCommit lets an app hold its transaction lock while the
+// network checks the parent, applies events, and acknowledges the record.
+func (c *Connector) HandleNetRecordWithCommit(ctx context.Context, rec net.ThreadRecord, commit func(func() error) error) error {
+	if handler, ok := c.app.(interface {
+		HandleNetRecordWithCommit(context.Context, net.ThreadRecord, thread.Key, func(func() error) error) error
+	}); ok {
+		return handler.HandleNetRecordWithCommit(ctx, rec, c.threadKey, commit)
+	}
+	return commit(func() error { return c.HandleNetRecord(ctx, rec) })
+}
+
 // GetNetRecordCreateTime calls the connection app's GetNetRecordCreateTime to parse the record createtime.
 func (c *Connector) GetNetRecordCreateTime(ctx context.Context, rec net.ThreadRecord) (int64, error) {
 	return c.app.GetNetRecordCreateTime(ctx, rec, c.threadKey)
+}
+
+// CheckSyncReady lets stateful applications suspend sync during initialization.
+func (c *Connector) CheckSyncReady() error {
+	if app, ok := c.app.(interface{ CheckSyncReady() error }); ok {
+		return app.CheckSyncReady()
+	}
+	return nil
 }

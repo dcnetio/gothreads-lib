@@ -18,6 +18,7 @@ type linkedRecord interface {
 // Collector maintains an ordered list of records from multiple sources (thread-safe)
 type recordCollector struct {
 	rs       map[peer.ID]*recordSequence
+	tips     map[peer.ID][]cid.Cid
 	counters map[peer.ID]int64
 	lock     sync.Mutex
 }
@@ -27,6 +28,15 @@ func newRecordCollector() *recordCollector {
 		rs:       make(map[peer.ID]*recordSequence),
 		counters: make(map[peer.ID]int64),
 	}
+}
+
+func (r *recordCollector) expect(lid peer.ID, tip cid.Cid) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if r.tips == nil {
+		r.tips = make(map[peer.ID][]cid.Cid)
+	}
+	r.tips[lid] = append(r.tips[lid], tip)
 }
 
 // Store the record of the log.
@@ -82,7 +92,15 @@ func (r *recordCollector) List() (map[peer.ID]peerRecords, error) {
 		for i := 0; i < len(ordered); i++ {
 			casted[i] = ordered[i].(core.Record)
 		}
-		logSeqs[id] = peerRecords{
+		// Another peer may already have supplied the remaining records.
+		var missing cid.Cid
+		for _, tip := range r.tips[id] {
+			if _, ok := seq.set[tip]; !ok {
+				missing = tip
+				break
+			}
+		}
+		logSeqs[id] = peerRecords{more: missing,
 			records: casted,
 			counter: counter,
 		}

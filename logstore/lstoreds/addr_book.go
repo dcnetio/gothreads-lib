@@ -150,12 +150,13 @@ func (ab *DsAddrBook) UpdateAddrs(t thread.ID, p peer.ID, oldTTL time.Duration, 
 	pr.Lock()
 	defer pr.Unlock()
 
-	newExp := time.Now().Add(newTTL).Unix()
+	newExp := time.Now().Add(newTTL)
 	for _, entry := range pr.Addrs {
 		if entry.Ttl != int64(oldTTL) {
 			continue
 		}
-		entry.Ttl, entry.Expiry = int64(newTTL), newExp
+		entry.Ttl = int64(newTTL)
+		setExpiry(entry, newExp)
 		pr.dirty = true
 	}
 
@@ -239,7 +240,7 @@ func (ab *DsAddrBook) AddrsEdge(t thread.ID) (uint64, error) {
 
 	var (
 		as  []util.PeerAddr
-		now = time.Now().Unix()
+		now = time.Now()
 	)
 	for entry := range result.Next() {
 		_, pid, addrRec, err := ab.decodeAddrEntry(entry, true)
@@ -247,7 +248,7 @@ func (ab *DsAddrBook) AddrsEdge(t thread.ID) (uint64, error) {
 			return 0, err
 		}
 		for i := 0; i < len(addrRec.Addrs); i++ {
-			if addrRec.Addrs[i].Expiry > now {
+			if expiryOf(addrRec.Addrs[i]).After(now) {
 				// invariant: no address duplicates for the peer
 				as = append(as, util.PeerAddr{
 					PeerID: pid,
@@ -319,6 +320,17 @@ func (ab *DsAddrBook) loadRecord(t thread.ID, p peer.ID, cache bool, update bool
 
 }
 
+// Keep seconds for older stores. Permanent libp2p TTLs can exceed
+// the range of UnixNano, so never combine the two into a single int64.
+func expiryOf(entry *pb.AddrBookRecord_AddrEntry) time.Time {
+	return time.Unix(entry.Expiry, int64(entry.ExpiryNanos))
+}
+
+func setExpiry(entry *pb.AddrBookRecord_AddrEntry, t time.Time) {
+	entry.Expiry = t.Unix()
+	entry.ExpiryNanos = int32(t.Nanosecond())
+}
+
 // clean is called on records to perform housekeeping. The return value indicates if the record was changed
 // as a result of this call.
 //
@@ -334,9 +346,10 @@ func (ab *DsAddrBook) loadRecord(t thread.ID, p peer.ID, cache bool, update bool
 // * after an entry has been modified (e.g. addresses have been added or removed, TTLs updated, etc.)
 //
 // If the return value is true, the caller should perform a flush immediately to sync the record with the store.
-func (r *addrsRecord) clean() (chgd bool) {
-	now := time.Now().Unix()
-	if !r.dirty && len(r.Addrs) > 0 && r.Addrs[0].Expiry > now {
+func (r *addrsRecord) clean() (chgd bool) { return r.cleanAt(time.Now()) }
+
+func (r *addrsRecord) cleanAt(now time.Time) bool {
+	if !r.dirty && len(r.Addrs) > 0 && expiryOf(r.Addrs[0]).After(now) {
 		// record is not dirty, and we have no expired entries to purge.
 		return false
 	}
@@ -351,7 +364,7 @@ func (r *addrsRecord) clean() (chgd bool) {
 		// the record has been modified, so it may need resorting.
 		// we keep addresses sorted by expiration, where 0 is the soonest expiring.
 		sort.Slice(r.Addrs, func(i, j int) bool {
-			return r.Addrs[i].Expiry < r.Addrs[j].Expiry
+			return expiryOf(r.Addrs[i]).Before(expiryOf(r.Addrs[j]))
 		})
 	}
 
@@ -359,7 +372,7 @@ func (r *addrsRecord) clean() (chgd bool) {
 	// survivor and split the slice on its index.
 	pivot := -1
 	for i, addr := range r.Addrs {
-		if addr.Expiry > now {
+		if expiryOf(addr).After(now) {
 			break
 		}
 		pivot = i
@@ -409,7 +422,7 @@ func (ab *DsAddrBook) setAddrs(t thread.ID, p peer.ID, addrs []ma.Multiaddr, ttl
 	pr.Lock()
 	defer pr.Unlock()
 
-	newExp := time.Now().Add(ttl).Unix()
+	newExp := time.Now().Add(ttl)
 	existed := make([]bool, len(addrs)) // keeps track of which addrs we found.
 
 Outer:
@@ -420,13 +433,13 @@ Outer:
 				switch mode {
 				case ttlOverride:
 					have.Ttl = int64(ttl)
-					have.Expiry = newExp
+					setExpiry(have, newExp)
 				case ttlExtend:
 					if int64(ttl) > have.Ttl {
 						have.Ttl = int64(ttl)
 					}
-					if newExp > have.Expiry {
-						have.Expiry = newExp
+					if newExp.After(expiryOf(have)) {
+						setExpiry(have, newExp)
 					}
 				default:
 					panic("BUG: unimplemented ttl mode")
@@ -447,10 +460,10 @@ Outer:
 		}
 		addr := addrs[i]
 		entry := &pb.AddrBookRecord_AddrEntry{
-			Addr:   &pb.ProtoAddr{Multiaddr: addr},
-			Ttl:    int64(ttl),
-			Expiry: newExp,
+			Addr: &pb.ProtoAddr{Multiaddr: addr},
+			Ttl:  int64(ttl),
 		}
+		setExpiry(entry, newExp)
 		added = append(added, entry)
 		// note: there's a minor chance that writing the record will fail, in which case we would've broadcast
 		// the addresses without persisting them. This is very unlikely and not much of an issue.
@@ -544,7 +557,7 @@ func (ab *DsAddrBook) DumpAddrs() (logstore.DumpAddrBook, error) {
 					var r = rec.Addrs[i]
 					addrs[i] = logstore.ExpiredAddress{
 						Addr:    r.Addr.Multiaddr,
-						Expires: time.Unix(r.Expiry, 0),
+						Expires: expiryOf(r),
 					}
 				}
 				lm[lid] = addrs

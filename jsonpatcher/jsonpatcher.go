@@ -3,6 +3,7 @@ package jsonpatcher
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -117,7 +118,7 @@ func (jp *jsonPatcher) Reduce(
 	}
 	defer txn.Discard(context.Background())
 
-	sort.Slice(events, func(i, j int) bool {
+	sort.SliceStable(events, func(i, j int) bool {
 		ei, oki := events[i].(patchEvent)
 		ej, okj := events[j].(patchEvent)
 
@@ -128,13 +129,29 @@ func (jp *jsonPatcher) Reduce(
 		return ei.time().Before(ej.time())
 	})
 
-	actions := make([]core.ReduceAction, len(events))
-	for i, e := range events {
+	actions := make([]core.ReduceAction, 0, len(events))
+	for _, e := range events {
 		je, ok := e.(patchEvent)
 		if !ok {
 			return nil, fmt.Errorf("event unrecognized for jsonpatcher eventcodec")
 		}
 		key := baseKey.ChildString(e.Collection()).ChildString(e.InstanceID().String())
+		canonical := je
+		canonical.Timestamp = je.time().UnixNano()
+		encoded, err := json.Marshal(canonical)
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256(encoded)
+		appliedKey := ds.NewKey("/jsonpatcher/applied").ChildString(fmt.Sprintf("%x", digest))
+		applied, err := txn.Has(context.Background(), appliedKey)
+		if err != nil {
+			return nil, err
+		}
+		if applied {
+			continue
+		}
+
 		switch je.Patch.Type {
 		case create:
 			exist, err := txn.Has(context.Background(), key)
@@ -142,7 +159,17 @@ func (jp *jsonPatcher) Reduce(
 				return nil, err
 			}
 			if exist {
-				return nil, fmt.Errorf("%s,key:%s,patch:%s", errCantCreateExistingInstance.Error(), key, je.Patch.JSONPatch)
+				value, err := txn.Get(context.Background(), key)
+				if err != nil {
+					return nil, err
+				}
+				if !bytes.Equal(value, je.Patch.JSONPatch) {
+					return nil, fmt.Errorf("%s,key:%s", errCantCreateExistingInstance.Error(), key)
+				}
+				if err := txn.Put(context.Background(), appliedKey, []byte{1}); err != nil {
+					return nil, err
+				}
+				continue
 			}
 			if err := txn.Put(context.Background(), key, je.Patch.JSONPatch); err != nil {
 				return nil, fmt.Errorf("error when reducing create event: %w", err)
@@ -150,7 +177,7 @@ func (jp *jsonPatcher) Reduce(
 			if err := indexFunc(e.Collection(), key, nil, je.Patch.JSONPatch, txn); err != nil {
 				return nil, fmt.Errorf("error when indexing created data: %w", err)
 			}
-			actions[i] = core.ReduceAction{Type: core.Create, Collection: e.Collection(), InstanceID: e.InstanceID()}
+			actions = append(actions, core.ReduceAction{Type: core.Create, Collection: e.Collection(), InstanceID: e.InstanceID()})
 
 			log.Debug("\tcreate operation applied")
 		case save:
@@ -170,12 +197,14 @@ func (jp *jsonPatcher) Reduce(
 			if err := indexFunc(e.Collection(), key, value, patchedValue, txn); err != nil {
 				return nil, fmt.Errorf("error when indexing created data: %w", err)
 			}
-			actions[i] = core.ReduceAction{Type: core.Save, Collection: e.Collection(), InstanceID: e.InstanceID()}
+			actions = append(actions, core.ReduceAction{Type: core.Save, Collection: e.Collection(), InstanceID: e.InstanceID()})
 			log.Debug("\tsave operation applied")
 			//todo need delete for release
 		case del:
 			value, err := txn.Get(context.Background(), key)
-			if err != nil {
+			if errors.Is(err, ds.ErrNotFound) {
+				value = nil
+			} else if err != nil {
 				return nil, err
 			}
 			if err := txn.Delete(context.Background(), key); err != nil {
@@ -184,10 +213,16 @@ func (jp *jsonPatcher) Reduce(
 			if err := indexFunc(e.Collection(), key, value, nil, txn); err != nil {
 				return nil, fmt.Errorf("error when removing index: %w", err)
 			}
-			actions[i] = core.ReduceAction{Type: core.Delete, Collection: e.Collection(), InstanceID: e.InstanceID()}
+			actions = append(actions, core.ReduceAction{Type: core.Delete, Collection: e.Collection(), InstanceID: e.InstanceID()})
 			log.Debug("\tdelete operation applied")
 		default:
 			return nil, errUnknownOperation
+		}
+		if err := txn.Put(context.Background(), appliedKey, []byte{1}); err != nil {
+			return nil, err
+		}
+		if err := txn.Put(context.Background(), RevisionKey(key), []byte{1}); err != nil {
+			return nil, err
 		}
 	}
 	if err := txn.Commit(context.Background()); err != nil {
@@ -252,18 +287,8 @@ type patchEvent struct {
 }
 
 func (je patchEvent) Time() []byte {
-	var nanos int64
-	switch ts := je.Timestamp.(type) {
-	case time.Time:
-		nanos = ts.UnixNano()
-	case int64:
-		nanos = ts
-	case int:
-		nanos = int64(ts)
-	}
 	buf := new(bytes.Buffer)
-	// Use big endian to preserve lexicographic sorting
-	_ = binary.Write(buf, binary.BigEndian, nanos)
+	_ = binary.Write(buf, binary.BigEndian, je.time().UnixNano())
 	return buf.Bytes()
 }
 
@@ -324,3 +349,8 @@ func (je patchEvent) Marshal() ([]byte, error) {
 }
 
 var _ core.Event = (*patchEvent)(nil)
+
+// RevisionKey tracks locally applied document changes, including deletions.
+func RevisionKey(key ds.Key) ds.Key {
+	return ds.NewKey("/jsonpatcher/revisions").Child(key)
+}

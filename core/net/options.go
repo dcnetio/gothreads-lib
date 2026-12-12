@@ -43,6 +43,8 @@ func WithNewThreadToken(t thread.Token) NewThreadOption {
 type ThreadOptions struct {
 	Token    thread.Token
 	APIToken Token
+	// ApplyRecord persists local application state before acknowledging a record.
+	ApplyRecord func() error
 }
 
 // ThreadOption specifies thread options.

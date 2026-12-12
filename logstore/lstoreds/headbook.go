@@ -3,6 +3,7 @@ package lstoreds
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -342,4 +343,51 @@ func (hb *dsHeadBook) decodeHeadEntry(
 		}
 	}
 	return
+}
+
+func (hb *dsHeadBook) CompareAndSwapHead(t thread.ID, p peer.ID, expected, next thread.Head) error {
+	ctx := context.Background()
+	txn, err := hb.ds.NewTransaction(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer txn.Discard(ctx)
+	key := dsLogKey(t, p, hbBase)
+	value, err := txn.Get(ctx, key)
+	current := thread.HeadUndef
+	if err == nil {
+		var record pb.HeadBookRecord
+		if err = proto.Unmarshal(value, &record); err != nil {
+			return err
+		}
+		if len(record.Heads) > 1 {
+			return core.ErrHeadConflict
+		}
+		if len(record.Heads) == 1 {
+			current = thread.Head{ID: record.Heads[0].Cid.Cid, Counter: record.Heads[0].Counter}
+		}
+	} else if !errors.Is(err, ds.ErrNotFound) {
+		return err
+	}
+	if !current.ID.Equals(expected.ID) || current.Counter != expected.Counter {
+		return core.ErrHeadConflict
+	}
+	record := pb.HeadBookRecord{}
+	if next.ID.Defined() {
+		record.Heads = []*pb.HeadBookRecord_HeadEntry{{Cid: &pb.ProtoCid{Cid: next.ID}, Counter: next.Counter}}
+	}
+	value, err = proto.Marshal(&record)
+	if err != nil {
+		return err
+	}
+	if err = txn.Put(ctx, key, value); err != nil {
+		return err
+	}
+	if err = hb.invalidateEdge(txn, t); err != nil {
+		return err
+	}
+	if err = txn.Commit(ctx); err != nil && err.Error() == badger.ErrConflict.Error() {
+		return core.ErrHeadConflict
+	}
+	return err
 }

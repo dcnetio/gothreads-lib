@@ -232,12 +232,9 @@ func (r *Record) PubKey() []byte {
 }
 
 func (r *Record) Verify(key ic.PubKey) error {
-	if r.block == nil {
-		return fmt.Errorf("block not loaded")
-	}
 	var payload []byte
 	if r.PrevID().Defined() {
-		payload = append(r.block.Cid().Bytes(), r.PrevID().Bytes()...)
+		payload = append(r.BlockID().Bytes(), r.PrevID().Bytes()...)
 	} else {
 		payload = r.PubKey()
 	}

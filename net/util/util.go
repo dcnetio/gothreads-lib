@@ -1,6 +1,7 @@
 package util
 
 import (
+	"context"
 	"sync"
 
 	"github.com/dcnetio/gothreads-lib/core/thread"
@@ -84,6 +85,18 @@ type Semaphore struct {
 // Blocking acquire
 func (s *Semaphore) Acquire() {
 	s.inner <- struct{}{}
+}
+
+func (s *Semaphore) AcquireContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.inner <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Non-blocking acquire

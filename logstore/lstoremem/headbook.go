@@ -206,3 +206,28 @@ func (mhb *memoryHeadBook) RestoreHeads(dump core.DumpHeadBook) error {
 
 	return nil
 }
+
+func (mhb *memoryHeadBook) CompareAndSwapHead(t thread.ID, p peer.ID, expected, next thread.Head) error {
+	mhb.Lock()
+	defer mhb.Unlock()
+	heads := mhb.getHeads(t, p, false)
+	if len(heads) > 1 {
+		return core.ErrHeadConflict
+	}
+	current := thread.HeadUndef
+	for id, counter := range heads {
+		current = thread.Head{ID: id, Counter: counter}
+	}
+	if !current.ID.Equals(expected.ID) || current.Counter != expected.Counter {
+		return core.ErrHeadConflict
+	}
+	mhb.getHeads(t, p, true)
+	replacement := make(map[cid.Cid]int64)
+	if next.ID.Defined() {
+		replacement[next.ID] = next.Counter
+	}
+	state := mhb.threads[t]
+	state.heads[p] = replacement
+	mhb.updateEdge(t)
+	return nil
+}

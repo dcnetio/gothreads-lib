@@ -2,7 +2,9 @@ package db
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,10 +13,12 @@ import (
 	"sync"
 
 	"github.com/dcnetio/gothreads-lib/core/app"
+	lstore "github.com/dcnetio/gothreads-lib/core/logstore"
 	"github.com/dcnetio/gothreads-lib/core/net"
 	"github.com/dcnetio/gothreads-lib/core/thread"
 	sym "github.com/dcnetio/gothreads-lib/crypto/symmetric"
 	kt "github.com/dcnetio/gothreads-lib/db/keytransform"
+	"github.com/dcnetio/gothreads-lib/jsonpatcher"
 	pb "github.com/dcnetio/gothreads-lib/net/pb"
 	"github.com/dcnetio/gothreads-lib/util"
 	proto "github.com/gogo/protobuf/proto"
@@ -22,16 +26,22 @@ import (
 	"github.com/ipfs/go-datastore/keytransform"
 	"github.com/ipfs/go-datastore/query"
 	logging "github.com/ipfs/go-log/v2"
+	"github.com/libp2p/go-libp2p/core/peer"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multibase"
 	"golang.org/x/sync/errgroup"
 )
 
 var (
+	// ErrDBClosed indicates a write raced with closing the database.
+	ErrDBClosed        = errors.New("database is closed")
+	snapshotPendingKey = ds.NewKey("/snapshot/pending")
 	// ErrDBNotFound indicates that the specified db doesn't exist in the manager.
 	ErrDBNotFound = errors.New("db not found")
 	// ErrDBExists indicates that the specified db alrady exists in the manager.
 	ErrDBExists = errors.New("db already exists")
+	// ErrSnapshotPending requires retrying the interrupted snapshot import.
+	ErrSnapshotPending = errors.New("snapshot import is pending, retry PreloadDBFromReader")
 
 	// MaxLoadConcurrency is the max number of dbs that will be concurrently loaded when the manager starts.
 	MaxLoadConcurrency = 100
@@ -47,8 +57,11 @@ type Manager struct {
 	store   kt.TxnDatastoreExtended
 	network app.Net
 
-	lk  sync.RWMutex
-	dbs map[thread.ID]*DB
+	initLock     sync.Mutex
+	initializing map[thread.ID]chan struct{}
+	lk           sync.RWMutex
+	closed       bool
+	dbs          map[thread.ID]*DB
 }
 
 // NewManager hydrates and starts dbs from prefixes.
@@ -85,9 +98,11 @@ func NewManager(store kt.TxnDatastoreExtended, network app.Net, opts ...NewOptio
 	lim := make(chan struct{}, MaxLoadConcurrency)
 	var lk sync.Mutex
 	var i int
+	var queryErr error
 	for res := range results.Next() {
 		if res.Error != nil {
-			return nil, err
+			queryErr = res.Error
+			break
 		}
 
 		lim <- struct{}{}
@@ -133,10 +148,7 @@ func NewManager(store kt.TxnDatastoreExtended, network app.Net, opts ...NewOptio
 			return nil
 		})
 	}
-	for i := 0; i < cap(lim); i++ {
-		lim <- struct{}{}
-	}
-	if err := eg.Wait(); err != nil {
+	if err := errors.Join(queryErr, eg.Wait()); err != nil {
 		return nil, err
 	}
 
@@ -150,8 +162,58 @@ func (m *Manager) GetToken(ctx context.Context, identity thread.Identity) (threa
 	return m.network.GetToken(ctx, identity)
 }
 
+// Serialize imports only for the same database. Never wait for a peer or
+// snapshot reader while holding the manager-wide mutex.
+func (m *Manager) lockInit(ctx context.Context, id thread.ID) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.lk.RLock()
+		closed := m.closed
+		m.lk.RUnlock()
+		if closed {
+			return nil, ErrDBClosed
+		}
+		m.initLock.Lock()
+		if m.initializing == nil {
+			m.initializing = make(map[thread.ID]chan struct{})
+		}
+		done := m.initializing[id]
+		if done == nil {
+			done = make(chan struct{})
+			m.initializing[id] = done
+			m.initLock.Unlock()
+			return func() { m.initLock.Lock(); delete(m.initializing, id); close(done); m.initLock.Unlock() }, nil
+		}
+		m.initLock.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+	}
+}
+
+// SnapshotRequired is a download hint. Import and reuse still check the
+// database, thread key and pending marker under the per-thread lock.
+func (m *Manager) SnapshotRequired(ctx context.Context, id thread.ID) (bool, error) {
+	m.lk.RLock()
+	database := m.dbs[id]
+	m.lk.RUnlock()
+	if database == nil {
+		return true, nil
+	}
+	return database.snapshotPending.Load(), ctx.Err()
+}
+
 // NewDB creates a new db and prefixes its datastore with base key.
 func (m *Manager) NewDB(ctx context.Context, id thread.ID, opts ...NewManagedOption) (*DB, error) {
+	unlock, err := m.lockInit(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	log.Debugf("manager: creating new db with id %s", id)
 	m.lk.RLock()
 	_, ok := m.dbs[id]
@@ -191,9 +253,9 @@ func (m *Manager) NewDB(ctx context.Context, id thread.ID, opts ...NewManagedOpt
 	if err != nil {
 		return nil, err
 	}
-	m.lk.Lock()
-	m.dbs[id] = db
-	m.lk.Unlock()
+	if err := m.register(id, db); err != nil {
+		return nil, err
+	}
 
 	log.Debugf("manager: created new db with id %s", id)
 	return db, nil
@@ -208,6 +270,19 @@ func (m *Manager) NewDBFromAddr(
 	key thread.Key,
 	opts ...NewManagedOption,
 ) (*DB, error) {
+	id, err := thread.FromAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := m.lockInit(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return m.newDBFromAddr(ctx, addr, key, opts...)
+}
+
+func (m *Manager) newDBFromAddr(ctx context.Context, addr ma.Multiaddr, key thread.Key, opts ...NewManagedOption) (*DB, error) {
 	log.Debugf("manager: creating new db from address %s", addr)
 	id, err := thread.FromAddr(addr)
 	if err != nil {
@@ -215,11 +290,8 @@ func (m *Manager) NewDBFromAddr(
 	}
 
 	m.lk.RLock()
-	_, ok := m.dbs[id]
+	existing, ok := m.dbs[id]
 	m.lk.RUnlock()
-	if ok {
-		return nil, ErrDBExists
-	}
 
 	args := &NewManagedOptions{}
 	for _, opt := range opts {
@@ -232,6 +304,33 @@ func (m *Manager) NewDBFromAddr(
 	if key.Defined() && !key.CanRead() {
 		return nil, ErrThreadReadKeyRequired
 	}
+	if ok {
+		pending, err := existing.datastore.Has(ctx, snapshotPendingKey)
+		if err != nil {
+			return nil, err
+		}
+		if pending {
+			return nil, ErrSnapshotPending
+		}
+		info, err := m.network.GetThread(ctx, id, net.WithThreadToken(args.Token))
+		if err != nil {
+			return nil, err
+		}
+		if key.Defined() && !bytes.Equal(info.Key.Bytes(), key.Bytes()) {
+			return nil, errors.New("thread key does not match existing database")
+		}
+		if args.Block {
+			return existing, m.network.PullThread(ctx, id, net.WithThreadToken(args.Token))
+		}
+		go func() {
+			pullCtx, cancel := context.WithTimeout(context.Background(), pullThreadBackgroundTimeout)
+			defer cancel()
+			if err := m.network.PullThread(pullCtx, id, net.WithThreadToken(args.Token)); err != nil {
+				log.Errorf("pulling thread %s: %v", id, err)
+			}
+		}()
+		return existing, nil
+	}
 	log.Debugf("manager: adding thread to net %s", id)
 	if _, err := m.network.AddThread(
 		ctx,
@@ -240,7 +339,16 @@ func (m *Manager) NewDBFromAddr(
 		net.WithLogKey(args.LogKey),
 		net.WithNewThreadToken(args.Token),
 	); err != nil {
-		return nil, err
+		if !errors.Is(err, lstore.ErrLogExists) && !errors.Is(err, lstore.ErrThreadExists) {
+			return nil, err
+		}
+		info, getErr := m.network.GetThread(ctx, id, net.WithThreadToken(args.Token))
+		if getErr != nil {
+			return nil, getErr
+		}
+		if !bytes.Equal(info.Key.Bytes(), key.Bytes()) {
+			return nil, errors.New("thread key does not match existing database")
+		}
 	}
 	log.Debugf("manager: added thread to net %s", id)
 
@@ -252,9 +360,9 @@ func (m *Manager) NewDBFromAddr(
 	if err != nil {
 		return nil, err
 	}
-	m.lk.Lock()
-	m.dbs[id] = db
-	m.lk.Unlock()
+	if err := m.register(id, db); err != nil {
+		return nil, err
+	}
 
 	if args.Block {
 		log.Debugf("manager: pulling thread %s", id)
@@ -290,6 +398,9 @@ func (m *Manager) ListDBs(ctx context.Context, opts ...ManagedOption) (map[threa
 	defer m.lk.RUnlock()
 	dbs := make(map[thread.ID]*DB)
 	for id, db := range m.dbs {
+		if db.snapshotPending.Load() {
+			continue
+		}
 		log.Debugf("manager: getting thread %s from net", id)
 		if _, err := m.network.GetThread(ctx, id, net.WithThreadToken(args.Token)); err != nil {
 			return nil, err
@@ -323,11 +434,19 @@ func (m *Manager) GetDB(ctx context.Context, id thread.ID, opts ...ManagedOption
 	if !ok {
 		return nil, ErrDBNotFound
 	}
+	if err := db.CheckSyncReady(); err != nil {
+		return nil, err
+	}
 	return db, nil
 }
 
 // DeleteDB deletes a db by id.
 func (m *Manager) DeleteDB(ctx context.Context, id thread.ID, deleteThreadFlag bool, opts ...ManagedOption) error {
+	unlock, err := m.lockInit(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	log.Debugf("manager: deleting db %s", id)
 	args := &ManagedOptions{}
 	for _, opt := range opts {
@@ -400,16 +519,35 @@ func (m *Manager) Net() net.Net {
 	return m.network
 }
 
-// Close all dbs.
+func (m *Manager) register(id thread.ID, d *DB) error {
+	m.lk.Lock()
+	if m.closed {
+		m.lk.Unlock()
+		_ = d.Close()
+		return ErrDBClosed
+	}
+	m.dbs[id] = d
+	m.lk.Unlock()
+	return nil
+}
+
+// Close never holds the registry lock while waiting for a DB transaction.
+// A transaction callback may need the registry to finish.
 func (m *Manager) Close() error {
 	m.lk.Lock()
-	defer m.lk.Unlock()
-	for _, s := range m.dbs {
-		if err := s.Close(); err != nil {
-			log.Error("error when closing manager datastore: %v", err)
+	m.closed = true
+	dbs := make([]*DB, 0, len(m.dbs))
+	for _, d := range m.dbs {
+		dbs = append(dbs, d)
+	}
+	m.lk.Unlock()
+	var err error
+	for _, d := range dbs {
+		if e := d.Close(); e != nil {
+			err = errors.Join(err, e)
 		}
 	}
-	return nil
+	return err
 }
 
 // GetDBRecordsCount returns the number of records in the db.
@@ -434,7 +572,14 @@ func (m *Manager) ExportDBToFile(ctx context.Context, id thread.ID, path string,
 	if !ok {
 		return thread.Info{}, ErrDBNotFound
 	}
-	logState := ""
+	db.txnlock.RLock()
+	defer db.txnlock.RUnlock()
+	if pending, err := db.datastore.Has(ctx, snapshotPendingKey); err != nil {
+		return thread.Info{}, err
+	} else if pending {
+		return thread.Info{}, ErrSnapshotPending
+	}
+	var logState strings.Builder
 	logs, threadInfo, err := m.network.GetPbLogs(ctx, id)
 	if err != nil {
 		return thread.Info{}, err
@@ -444,23 +589,26 @@ func (m *Manager) ExportDBToFile(ctx context.Context, id thread.ID, path string,
 		if err != nil {
 			return thread.Info{}, err
 		}
-		if i == 0 {
-			logState = mbaseLog
-		} else {
-			logState = fmt.Sprintf("%s;%s", logState, mbaseLog)
+		if i > 0 {
+			logState.WriteByte(';')
 		}
+		logState.WriteString(mbaseLog)
 	}
 	logfile, err := os.Create(path)
 	if err != nil {
 		return thread.Info{}, err
 	}
 	defer func() {
-		logfile.Close()
+		if closeErr := logfile.Close(); err == nil {
+			err = closeErr
+		}
 	}()
-	logfile.Write([]byte(logState))
+	if _, err := logfile.WriteString(logState.String()); err != nil {
+		return thread.Info{}, err
+	}
 	// export db state to file
 	q := &Query{}
-	txn, err := db.datastore.NewTransactionExtended(context.Background(), true)
+	txn, err := db.datastore.NewTransactionExtended(ctx, true)
 	if err != nil {
 		return thread.Info{}, fmt.Errorf("error building internal query: %v", err)
 	}
@@ -496,167 +644,286 @@ func (m *Manager) ExportDBToFile(ctx context.Context, id thread.ID, path string,
 			record := fmt.Sprintf("%s|%s", res.Entry.Key, mValue)
 			enc = []byte(record)
 		}
-		logfile.Write([]byte("\n"))
-		logfile.Write(enc)
+		if err := ctx.Err(); err != nil {
+			return thread.Info{}, err
+		}
+		if _, err := logfile.Write(append([]byte("\n"), enc...)); err != nil {
+			return thread.Info{}, err
+		}
 
 	}
 	return threadInfo, nil
 }
 
-func (m *Manager) PreloadDBFromReader(ctx context.Context, ioReader io.Reader, addr ma.Multiaddr, key thread.Key, opts ...NewManagedOption) error {
-	log.Debug("manager: preloading db from reader")
+func (m *Manager) PreloadDBFromReader(ctx context.Context, input io.Reader, addr ma.Multiaddr, key thread.Key, opts ...NewManagedOption) error {
+	return m.PreloadDBFromSource(ctx, func() (io.ReadCloser, error) { return io.NopCloser(input), nil }, addr, key, opts...)
+}
+
+// PreloadDBFromSource opens the snapshot only after the per-thread lock
+// and reuse checks. Concurrent calls do not start duplicate file transfers.
+func (m *Manager) PreloadDBFromSource(ctx context.Context, open func() (io.ReadCloser, error), addr ma.Multiaddr, key thread.Key, opts ...NewManagedOption) error {
+
 	id, err := thread.FromAddr(addr)
 	if err != nil {
 		return err
 	}
-	m.lk.RLock()
-	_, ok := m.dbs[id]
-	m.lk.RUnlock()
-	if ok {
-		return ErrDBExists
+	unlock, err := m.lockInit(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if !key.CanRead() {
+		return ErrThreadReadKeyRequired
 	}
 	args := &NewManagedOptions{}
 	for _, opt := range opts {
 		opt(args)
 	}
-	if args.Name != "" && !nameRx.MatchString(args.Name) { // Pre-check name
+	if args.Name != "" && !nameRx.MatchString(args.Name) {
 		return ErrInvalidName
 	}
-
-	if key.Defined() && !key.CanRead() {
-		return ErrThreadReadKeyRequired
-	}
-	log.Debugf("manager: adding thread to net %s", id)
-	if _, err = m.network.AddThread(
-		ctx,
-		addr,
-		net.WithThreadKey(key),
-		net.WithLogKey(args.LogKey),
-		net.WithNewThreadToken(args.Token),
-	); err != nil {
-		return err
-	}
-	log.Debugf("manager: added thread to net %s ", id)
-
-	store, dbOpts, err := wrapDB(m.store, id, m.opts, args.Name, args.Collections...)
-	if err != nil {
-		return err
-	}
-	db, err := newDB(store, m.network, id, dbOpts)
-	if err != nil {
-		return err
-	}
-	m.lk.Lock()
-	m.dbs[id] = db
-	m.lk.Unlock()
-	// Import db status
-	readKey := key.Read()
-	if readKey == nil {
-		return fmt.Errorf("read key not found for thread %s", id)
-	}
-	reader := bufio.NewReader(ioReader)
-	//Read the first line and update the log head of threadInfo
-	stateValue, err := ReadLine(reader)
-	if err != nil {
-		return err
-	}
-	//移除头部32位hash
-	stateValue = stateValue[32:]
-	// Update the log head of threadInfo
-	logs := strings.Split(string(stateValue), ";")
-	pbLogs := make([]pb.Log, 0)
-	for _, log := range logs {
-		_, dec, err := multibase.Decode(log)
+	m.lk.RLock()
+	database := m.dbs[id]
+	m.lk.RUnlock()
+	pendingKey := snapshotPendingKey
+	if database != nil {
+		info, err := m.network.GetThread(ctx, id, net.WithThreadToken(args.Token))
 		if err != nil {
 			return err
 		}
-		pbLog := pb.Log{}
-
-		if err := proto.UnmarshalText(string(dec), &pbLog); err != nil {
-			continue
+		if !bytes.Equal(info.Key.Bytes(), key.Bytes()) {
+			return errors.New("thread key does not match existing database")
 		}
-		pbLogs = append(pbLogs, pbLog)
+		pending, err := database.datastore.Has(ctx, pendingKey)
+		if err != nil {
+			return err
+		}
+		if !pending {
+			_, err := m.newDBFromAddr(ctx, addr, key, opts...)
+			return err
+		}
 	}
-	if err := m.network.PreLoadLogs(id, pbLogs); err != nil {
-		m.DeleteDB(ctx, id, false)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Import db state
-	if err := m.importDBStateFromReader(id, reader, readKey); err != nil {
-		m.DeleteDB(ctx, id, false)
+	input, err := open()
+	if err != nil {
 		return err
 	}
-	return nil
+	defer input.Close()
+	reader := bufio.NewReader(input)
+	header, err := ReadLine(reader)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	logs, err := parseSnapshotLogs(header)
+	if err != nil {
+		return err
+	}
+	if database == nil {
+		_, err = m.network.AddThread(ctx, addr, net.WithThreadKey(key), net.WithLogKey(args.LogKey), net.WithNewThreadToken(args.Token))
+		if err != nil {
+			if !errors.Is(err, lstore.ErrLogExists) && !errors.Is(err, lstore.ErrThreadExists) {
+				return err
+			}
+			info, getErr := m.network.GetThread(ctx, id, net.WithThreadToken(args.Token))
+			if getErr != nil {
+				return getErr
+			}
+			if !bytes.Equal(info.Key.Bytes(), key.Bytes()) {
+				return errors.New("thread key does not match existing database")
+			}
+		}
+		store, dbOpts, err := wrapDB(m.store, id, m.opts, args.Name, args.Collections...)
+		if err != nil {
+			return err
+		}
+		// Persist the gate before ConnectApp exposes the new DB to remote writers.
+		if err := store.Put(ctx, pendingKey, []byte{1}); err != nil {
+			return err
+		}
+		database, err = newDB(store, m.network, id, dbOpts)
+		if err != nil {
+			return err
+		}
 
+		if err := m.register(id, database); err != nil {
+			return err
+		}
+	}
+	// A crash after the document commit must not mix those documents with
+	// a different snapshot on retry. Commit the header digest with the rows.
+	digest := sha256.Sum256(header)
+	marker, err := database.datastore.Get(ctx, pendingKey)
+	if err != nil {
+		return err
+	}
+	switch {
+	case bytes.Equal(marker, []byte{1}):
+		if err := database.importRows(ctx, reader, key.Read(), digest[:]); err != nil {
+			return err
+		}
+	case bytes.Equal(marker, digest[:]): // Only head installation remains.
+	default:
+		return errors.New("snapshot rows already committed; retry with the original snapshot")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := m.network.PreLoadLogs(id, logs); err != nil {
+		return err
+	}
+	if err := database.datastore.Delete(ctx, pendingKey); err != nil {
+		return err
+	}
+	database.snapshotPending.Store(false)
+	if args.Block {
+		return m.network.PullThread(ctx, id, net.WithThreadToken(args.Token))
+	}
+	go func() {
+		pullCtx, cancel := context.WithTimeout(context.Background(), pullThreadBackgroundTimeout)
+		defer cancel()
+		if err := m.network.PullThread(pullCtx, id, net.WithThreadToken(args.Token)); err != nil {
+			log.Errorf("pulling thread %s: %v", id, err)
+		}
+	}()
+	return nil
 }
 
-func (m *Manager) importDBStateFromReader(id thread.ID, r *bufio.Reader, readKey *sym.Key) error {
-	log.Debug("manager: importing db state from reader ")
+// parseSnapshotLogs accepts the SDK's plain header and node snapshots carrying
+// a 32-byte prefix. Malformed nonempty entries must never be silently skipped.
+func parseSnapshotLogs(header []byte) ([]pb.Log, error) {
+	parse := func(data []byte) ([]pb.Log, error) {
+		logs := make([]pb.Log, 0)
+		seen := make(map[peer.ID]struct{})
+		for _, entry := range strings.Split(string(data), ";") {
+			if entry == "" {
+				continue
+			}
+			_, decoded, err := multibase.Decode(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid snapshot log header: %w", err)
+			}
+			var log pb.Log
+			if err := proto.UnmarshalText(string(decoded), &log); err != nil {
+				return nil, fmt.Errorf("invalid snapshot log: %w", err)
+			}
+			if log.ID == nil || log.ID.ID == "" || log.PubKey == nil || log.PubKey.PubKey == nil || log.Head == nil {
+				return nil, errors.New("snapshot log is missing its identity")
+			}
+			lid, err := peer.IDFromPublicKey(log.PubKey.PubKey)
+			if err != nil || lid != log.ID.ID {
+				return nil, errors.New("snapshot log identity does not match public key")
+			}
+			if _, duplicate := seen[lid]; duplicate {
+				return nil, errors.New("duplicate snapshot log identity")
+			}
+			seen[lid] = struct{}{}
+			for _, addr := range log.Addrs {
+				if addr.Multiaddr == nil {
+					return nil, errors.New("invalid snapshot log address")
+				}
+			}
+			if log.Counter < 0 {
+				return nil, errors.New("invalid snapshot log counter")
+			}
+			logs = append(logs, log)
+		}
+		if len(logs) == 0 {
+			return nil, errors.New("snapshot log header is empty")
+		}
+		return logs, nil
+	}
+	logs, err := parse(header)
+	if err == nil {
+		return logs, nil
+	}
+	if len(header) > 32 {
+		return parse(header[32:])
+	}
+	return nil, err
+}
+
+func (m *Manager) importDBStateFromReader(id thread.ID, reader *bufio.Reader, readKey *sym.Key) error {
 	m.lk.RLock()
-	db, ok := m.dbs[id]
+	database, ok := m.dbs[id]
 	m.lk.RUnlock()
 	if !ok {
 		return ErrDBNotFound
 	}
+	return database.importRows(context.Background(), reader, readKey, nil)
+}
 
-	indexFunc := defaultIndexFunc(db)
+func (database *DB) importRows(ctx context.Context, reader *bufio.Reader, readKey *sym.Key, marker []byte) error {
+	database.txnlock.Lock()
+	defer database.txnlock.Unlock()
+	if database.closed {
+		return ErrDBClosed
+	}
+	txn, err := database.datastore.NewTransactionExtended(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer txn.Discard(context.WithoutCancel(ctx))
+	index := defaultIndexFunc(database)
 	for {
-		txn, err := db.datastore.NewTransactionExtended(context.Background(), false)
-		if err != nil {
-			return fmt.Errorf("error building internal query: %v", err)
-		}
-		defer txn.Discard(context.Background())
-		var key, mValue string
-		record, err := ReadLine(r)
-		if err == io.EOF {
-			break
-		}
-		//解析key和value
-		kv := strings.Split(string(record), "|")
-		if len(kv) == 2 {
-			key = kv[0]
-			mValue = kv[1]
-		} else {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// decode value with multibase
-		_, encValue, err := multibase.Decode(mValue)
-		if err != nil {
-			return err
+		record, readErr := ReadLine(reader)
+		if readErr != nil && readErr != io.EOF {
+			return readErr
 		}
-		decValue := encValue
-		// decrypt record if readKey is provided
-		if readKey != nil {
-			decValue, err = readKey.Decrypt([]byte(encValue))
+		if len(record) > 0 {
+			parts := strings.SplitN(string(record), "|", 2)
+			if len(parts) != 2 {
+				return errors.New("invalid snapshot row")
+			}
+			key := ds.NewKey(parts[0])
+			if !baseKey.IsAncestorOf(key) || len(key.Namespaces()) != len(baseKey.Namespaces())+2 {
+				return fmt.Errorf("invalid snapshot document key %s", key)
+			}
+			_, value, err := multibase.Decode(parts[1])
 			if err != nil {
 				return err
 			}
+			if readKey != nil {
+				value, err = readKey.Decrypt(value)
+				if err != nil {
+					return err
+				}
+			}
+			exists, err := txn.Has(ctx, key)
+			if err != nil {
+				return err
+			}
+			revision, err := txn.Has(ctx, jsonpatcher.RevisionKey(key))
+			if err != nil {
+				return err
+			}
+			if !exists && !revision {
+				if err := txn.Put(ctx, key, value); err != nil {
+					return err
+				}
+				names := key.Namespaces()
+				if err := index(names[len(names)-2], key, nil, value, txn); err != nil {
+					return err
+				}
+			}
 		}
-		setKey := ds.NewKey(key)
-		exist, err := txn.Has(context.Background(), setKey)
-		if err != nil {
-			return err
+		if readErr == io.EOF {
+			break
 		}
-		if exist {
-			continue
-		}
-		if err := txn.Put(context.Background(), setKey, decValue); err != nil {
-			return err
-		}
-		//key 中提取出collection,倒数第二个是collection
-		parts := strings.Split(key, "/")
-		if len(parts) < 2 {
-			return err
-		}
-		collection := parts[len(parts)-2]
-		if err := indexFunc(collection, setKey, nil, decValue, txn); err != nil {
-			return err
-		}
-		if err := txn.Commit(context.Background()); err != nil {
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if marker != nil {
+		if err := txn.Put(ctx, snapshotPendingKey, marker); err != nil {
 			return err
 		}
 	}
-	return nil
+	return txn.Commit(ctx)
 }
 
 func ReadLine(r *bufio.Reader) ([]byte, error) {

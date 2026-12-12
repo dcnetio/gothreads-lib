@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	nnet "net"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/dcnetio/gothreads-lib/logstore/lstoreds"
 	pb "github.com/dcnetio/gothreads-lib/net/pb"
 	"github.com/gogo/status"
+	"github.com/ipfs/go-cid"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/peer"
 	pstore "github.com/libp2p/go-libp2p/core/peerstore"
@@ -22,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 var (
@@ -51,7 +54,7 @@ func (s *server) getLogs(ctx context.Context, id thread.ID, pid peer.ID) ([]thre
 
 	log.Debugf("getting %s logs from %s...", id, pid)
 
-	client, err := s.dial(pid)
+	client, err := s.dialContext(ctx, pid)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +94,7 @@ func (s *server) pushLog(ctx context.Context, id thread.ID, lg thread.LogInfo, p
 
 	log.Debugf("pushing log %s to %s...", lg.ID, pid)
 
-	client, err := s.dial(pid)
+	client, err := s.dialContext(ctx, pid)
 	if err != nil {
 		return fmt.Errorf("dial %s failed: %w", pid, err)
 	}
@@ -106,6 +109,7 @@ func (s *server) pushLog(ctx context.Context, id thread.ID, lg thread.LogInfo, p
 
 // getRecords from specified peers.
 func (s *server) getRecords(
+	ctx context.Context,
 	peers []peer.ID,
 	tid thread.ID,
 	offsets map[peer.ID]thread.Head,
@@ -117,47 +121,63 @@ func (s *server) getRecords(
 	}
 
 	var (
-		rc = newRecordCollector()
-		wg sync.WaitGroup
+		collector = newRecordCollector()
+		wait      sync.WaitGroup
+		mutex     sync.Mutex
+		failures  []error
+		succeeded int
 	)
-	needGetted := 2
-	if len(peers) < 2 {
-		needGetted = len(peers)
-	}
-	getted := make(chan struct{}, len(peers))
-	gettedPeers := 0
-	// Pull from every peer
-	for _, p := range peers {
-		wg.Add(1)
-		go withErrLog(p, func(pid peer.ID) error {
-			return s.net.queueGetRecords.Call(pid, tid, func(ctx context.Context, pid peer.ID, tid thread.ID) error {
-				defer wg.Done()
-				recs, err := s.getRecordsFromPeer(ctx, tid, pid, req, sk)
+	slots := make(chan struct{}, 8)
+	seen := make(map[peer.ID]struct{}, len(peers))
+peersLoop:
+	for _, pid := range peers {
+		if _, exists := seen[pid]; exists {
+			continue
+		}
+		seen[pid] = struct{}{}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			break peersLoop
+		}
+		wait.Add(1)
+		go func(pid peer.ID) {
+			defer wait.Done()
+			defer func() { <-slots }()
+			err := s.net.queueGetRecords.Call(pid, tid, func(_ context.Context, pid peer.ID, tid thread.ID) error {
+				records, err := s.getRecordsFromPeer(ctx, tid, pid, req, sk)
 				if err != nil {
 					return err
 				}
-				for lid, rs := range recs {
-					rc.UpdateHeadCounter(lid, rs.counter)
-					for _, rec := range rs.records {
-						rc.Store(lid, rec)
+				for lid, rs := range records {
+					collector.UpdateHeadCounter(lid, rs.counter)
+					if rs.more.Defined() {
+						collector.expect(lid, rs.more)
+					}
+					for _, record := range rs.records {
+						collector.Store(lid, record)
 					}
 				}
-				gettedPeers++
-				time.Sleep(time.Second * 1) // Sleep to avoid too many concurrent requests
-				if len(recs) > 0 && gettedPeers >= needGetted {
-					getted <- struct{}{} // If we got all records from one peer, we're done
-				}
+				mutex.Lock()
+				succeeded++
+				mutex.Unlock()
 				return nil
 			})
-		})
+			if err != nil {
+				mutex.Lock()
+				failures = append(failures, err)
+				mutex.Unlock()
+			}
+		}(pid)
 	}
-	go func() {
-		wg.Wait()
-		close(getted)
-	}()
-	<-getted
-
-	return rc.List()
+	wait.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if succeeded == 0 && len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
+	return collector.List()
 }
 
 func (s *server) buildGetRecordsRequest(
@@ -199,6 +219,7 @@ func (s *server) buildGetRecordsRequest(
 type peerRecords struct {
 	records []core.Record
 	counter int64
+	more    cid.Cid // advertised log head beyond this page, if any
 }
 
 // Send GetRecords request to a certain peer.
@@ -210,7 +231,7 @@ func (s *server) getRecordsFromPeer(
 	serviceKey *sym.Key,
 ) (map[peer.ID]peerRecords, error) {
 	log.Debugf("getting records from %s...", pid)
-	client, err := s.dial(pid)
+	client, err := s.dialContext(ctx, pid)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s failed: %w", pid, err)
 	}
@@ -218,14 +239,34 @@ func (s *server) getRecordsFromPeer(
 	recs := make(map[peer.ID]peerRecords)
 	cctx, cancel := context.WithTimeout(ctx, PullTimeout*5)
 	defer cancel()
-	reply, err := client.GetRecords(cctx, req)
+	var reply *pb.GetRecordsReply
+	for retry := 0; ; retry++ {
+		reply, err = client.GetRecords(cctx, req)
+		if err == nil || retry >= 3 || grpcstatus.Code(err) != codes.ResourceExhausted || !strings.HasSuffix(grpcstatus.Convert(err).Message(), ErrRecordScanBudget.Error()) {
+			break
+		}
+		select {
+		case <-cctx.Done():
+			return nil, cctx.Err()
+		case <-time.After(50 * time.Millisecond << retry):
+		}
+	}
 	if err != nil {
 		log.Warnf("get records from %s failed: %s", pid, err)
 		return recs, err
 	}
 
 	for _, l := range reply.Logs {
+		if l == nil || l.LogID == nil || l.LogID.ID == "" {
+			return nil, errors.New("missing log identity in record page")
+		}
 		var logID = l.LogID.ID
+		if _, exists := recs[logID]; exists {
+			return nil, errors.New("duplicate log in record page")
+		}
+		if len(l.Records) == 0 {
+			continue
+		}
 		log.Debugf("received %d records in log %s from %s", len(l.Records), logID, pid)
 
 		if l.Log != nil && len(l.Log.Addrs) > 0 {
@@ -240,22 +281,34 @@ func (s *server) getRecordsFromPeer(
 
 		if pk == nil {
 			if l.Log == nil || l.Log.PubKey == nil {
-				// cannot verify received records
-				continue
+				return nil, errors.New("cannot verify records without a public key")
 			}
 			if err := s.net.store.AddPubKey(tid, logID, l.Log.PubKey); err != nil {
 				return nil, err
 			}
 			pk = l.Log.PubKey
 		}
-		var records []core.Record
+		var more cid.Cid
+		if l.Log != nil && l.Log.Head != nil {
+			more = l.Log.Head.Cid
+		}
+		records := make([]core.Record, 0, len(l.Records))
 		for _, r := range l.Records {
+			if err := cctx.Err(); err != nil {
+				return nil, err
+			}
+			if r == nil {
+				return nil, errors.New("empty record in page")
+			}
 			rec, err := cbor.RecordFromProto(r, serviceKey)
 			if err != nil {
 				return nil, err
 			}
 			if err = rec.Verify(pk); err != nil {
 				return nil, err
+			}
+			if more.Equals(rec.Cid()) {
+				more = cid.Undef
 			}
 			records = append(records, rec)
 		}
@@ -266,7 +319,9 @@ func (s *server) getRecordsFromPeer(
 		if l.Log != nil {
 			counter = l.Log.Counter
 		}
+		// Newly discovered logs can use a smaller remote page size.
 		recs[logID] = peerRecords{
+			more:    more,
 			records: records,
 			counter: counter,
 		}
@@ -461,6 +516,12 @@ func (s *server) exchangeEdges(ctx context.Context, pid peer.ID, tids []thread.I
 
 // dial attempts to open a gRPC connection over libp2p to a peer.
 func (s *server) dial(peerID peer.ID) (pb.ServiceClient, error) {
+	return s.dialContext(s.net.ctx, peerID)
+}
+func (s *server) dialContext(parent context.Context, peerID peer.ID) (pb.ServiceClient, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
 	s.Lock()
 	conn, ok := s.conns[peerID]
 	if ok {
@@ -474,14 +535,14 @@ func (s *server) dial(peerID peer.ID) (pb.ServiceClient, error) {
 		}
 	}
 	s.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), DialTimeout)
+	ctx, cancel := context.WithTimeout(parent, DialTimeout)
 	defer cancel()
 	conn, err := NewGrpcClientWithBlock(ctx, peerID.String(), s.opts...)
 	if err != nil {
 		//The connection failed. Try to use external objects to assist in processing and then connect again.
-		if s.net.threadExternal != nil && s.net.threadExternal.ConnectToPeer(ctx, s.net.host, peerID) {
-			nctx, ncancel := context.WithTimeout(context.Background(), DialTimeout)
-			defer ncancel()
+		nctx, ncancel := context.WithTimeout(parent, DialTimeout)
+		defer ncancel()
+		if parent.Err() == nil && s.net.threadExternal != nil && s.net.threadExternal.ConnectToPeer(nctx, s.net.host, peerID) {
 			conn, err = NewGrpcClientWithBlock(nctx, peerID.String(), s.opts...)
 			if err != nil {
 				return nil, err
@@ -492,6 +553,14 @@ func (s *server) dial(peerID peer.ID) (pb.ServiceClient, error) {
 	}
 	s.Lock()
 	defer s.Unlock()
+	if s.net.ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, context.Canceled
+	}
+	if current := s.conns[peerID]; current != nil && current.GetState() != connectivity.Shutdown {
+		_ = conn.Close()
+		return pb.NewServiceClient(current), nil
+	}
 	s.conns[peerID] = conn
 	return pb.NewServiceClient(conn), nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/dcnetio/gothreads-lib/core/app"
@@ -29,7 +30,10 @@ import (
 	"google.golang.org/grpc"
 )
 
+// Deprecated: HostKey is the last initialized network's key. For concurrent
+// networks use Host().Peerstore().PrivKey(Host().ID()) on the specific host.
 var HostKey crypto.PrivKey
+var hostKeyMu sync.Mutex
 
 type NetBoostrapper interface {
 	app.Net
@@ -72,14 +76,14 @@ func DefaultNetwork(opts ...NetOption) (NetBoostrapper, error) {
 	}
 	fin.Add(pstore)
 
-	HostKey, err = getIPFSHostKey(config)
+	hostKey, err := getIPFSHostKey(config)
 	if err != nil {
 		return nil, fin.Cleanup(err)
 	}
 
 	h, d, err := ipfslite.SetupLibp2p(
 		ctx,
-		HostKey,
+		hostKey,
 		nil,
 		[]ma.Multiaddr{config.HostAddr},
 		peerstore,
@@ -117,6 +121,9 @@ func DefaultNetwork(opts ...NetOption) (NetBoostrapper, error) {
 		return nil, fin.Cleanup(err)
 	}
 	fin.Add(h, d, api)
+	hostKeyMu.Lock()
+	HostKey = hostKey
+	hostKeyMu.Unlock()
 
 	return &netBoostrapper{
 		Net:       api,
@@ -163,12 +170,12 @@ func badgerStore(repoPath string, fin *finalizer.Finalizer) (ds.Batching, error)
 	if err := os.MkdirAll(repoPath, os.ModePerm); err != nil {
 		return nil, err
 	}
-	opt := &badger.DefaultOptions
+	opt := badger.DefaultOptions
 	//opt.BypassLockGuard = true
 	opt.GcDiscardRatio = 0.05
 	opt.ValueLogFileSize = 1 << 30
 	opt.ValueThreshold = 1024
-	dstore, err := badger.NewDatastore(repoPath, opt)
+	dstore, err := badger.NewDatastore(repoPath, &opt)
 	if err != nil {
 		return nil, err
 	}

@@ -1,8 +1,10 @@
 package test
 
 import (
+	"errors"
 	"sort"
 	"strconv"
+	"sync"
 	"testing"
 
 	core "github.com/dcnetio/gothreads-lib/core/logstore"
@@ -16,11 +18,12 @@ import (
 )
 
 var headBookSuite = map[string]func(hb core.HeadBook) func(*testing.T){
-	"AddGetHeads": testHeadBookAddHeads,
-	"SetGetHeads": testHeadBookSetHeads,
-	"ClearHeads":  testHeadBookClearHeads,
-	"ExportHeads": testHeadBookExport,
-	"HeadsEdge":   testHeadBookEdge,
+	"AddGetHeads":    testHeadBookAddHeads,
+	"SetGetHeads":    testHeadBookSetHeads,
+	"ClearHeads":     testHeadBookClearHeads,
+	"ExportHeads":    testHeadBookExport,
+	"HeadsEdge":      testHeadBookEdge,
+	"CompareAndSwap": testHeadBookCompareAndSwap,
 }
 
 type HeadBookFactory func() (core.HeadBook, func())
@@ -422,4 +425,46 @@ func equalHeads(h1, h2 []thread.Head) bool {
 	}
 
 	return true
+}
+
+func testHeadBookCompareAndSwap(hb core.HeadBook) func(*testing.T) {
+	return func(t *testing.T) {
+		tid, logs := genHeads(1, 33)
+		for lid, heads := range logs {
+			var wait sync.WaitGroup
+			results := make(chan error, 32)
+			for _, next := range heads[:32] {
+				wait.Add(1)
+				go func(next thread.Head) {
+					defer wait.Done()
+					results <- core.CompareAndSwapHead(hb, tid, lid, thread.HeadUndef, next)
+				}(next)
+			}
+			wait.Wait()
+			close(results)
+			wins := 0
+			for err := range results {
+				if err == nil {
+					wins++
+				} else if !errors.Is(err, core.ErrHeadConflict) {
+					t.Fatal(err)
+				}
+			}
+			if wins != 1 {
+				t.Fatalf("expected one CAS winner, got %d", wins)
+			}
+			stored, err := hb.Heads(tid, lid)
+			if err != nil || len(stored) != 1 {
+				t.Fatalf("invalid stored head: %v %v", stored, err)
+			}
+			wrong := stored[0]
+			wrong.ID = heads[32].ID
+			if err := core.CompareAndSwapHead(hb, tid, lid, wrong, heads[32]); !errors.Is(err, core.ErrHeadConflict) {
+				t.Fatalf("same-counter CID mismatch accepted: %v", err)
+			}
+			if err := core.CompareAndSwapHead(hb, tid, lid, stored[0], heads[32]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

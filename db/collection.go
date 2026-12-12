@@ -647,10 +647,21 @@ func (t *Txn) Commit() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), createNetRecordTimeout)
 	defer cancel()
-	if _, err = t.collection.db.connector.CreateNetRecord(ctx, node, t.token); err != nil {
+	applied := false
+	apply := func() error {
+		if applied {
+			return nil
+		}
+		if err := t.collection.db.dispatcher.Dispatch(events); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	}
+	if _, err = t.collection.db.connector.CreateNetRecord(ctx, node, t.token, apply); err != nil {
 		return err
 	}
-	if err = t.collection.db.dispatcher.Dispatch(events); err != nil {
+	if err = apply(); err != nil {
 		return err
 	}
 	return t.collection.db.notifyTxnEvents(node, t.token)
