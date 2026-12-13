@@ -16,6 +16,7 @@ import (
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	cbornode "github.com/ipfs/go-ipld-cbor"
+	format "github.com/ipfs/go-ipld-format"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	ma "github.com/multiformats/go-multiaddr"
@@ -157,7 +158,7 @@ func TestSyncIndexResume(t *testing.T) {
 			pid := n.host.ID()
 			s := &server{net: n, conns: map[peer.ID]*grpc.ClientConn{pid: c}}
 			defer c.Close()
-			_, err = s.getRecords(context.Background(), []peer.ID{pid}, info.ID, map[peer.ID]thread.Head{pid: {Counter: 42}}, 1)
+			_, err = s.getRecords(context.Background(), []peer.ID{pid}, info.ID, map[peer.ID]thread.Head{pid: {Counter: 42}}, 1, nil)
 			if int(calls.Load()) != tc.want || (err == nil) != (tc.fails < tc.want) {
 				t.Fatalf("calls=%d err=%v", calls.Load(), err)
 			}
@@ -215,10 +216,26 @@ func TestSyncPullDoesNotBlockWriterOrClose(t *testing.T) {
 	}
 }
 
+type countingDAG struct {
+	format.DAGService
+	submitted atomic.Int64
+}
+
+func (d *countingDAG) Add(ctx context.Context, node format.Node) error {
+	d.submitted.Add(1)
+	return d.DAGService.Add(ctx, node)
+}
+func (d *countingDAG) AddMany(ctx context.Context, nodes []format.Node) error {
+	d.submitted.Add(int64(len(nodes)))
+	return d.DAGService.AddMany(ctx, nodes)
+}
+
 func TestSyncPagedReducer(t *testing.T) {
 	source, target := makeNetwork(t).(*net), makeNetwork(t).(*net)
 	defer source.Close()
 	defer target.Close()
+	dag := &countingDAG{DAGService: target.DAGService}
+	target.DAGService = dag
 	target.conf.NetPullingLimit = 2
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -251,10 +268,14 @@ func TestSyncPagedReducer(t *testing.T) {
 		t.Fatal("reducer error hidden")
 	}
 	app.fail.Store(false)
+	dag.submitted.Store(0)
 	for i := 0; i < 2; i++ {
 		if err = target.PullThread(ctx, info.ID); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if got := dag.submitted.Load(); got != 7*4 {
+		t.Errorf("DAG nodes submitted=%d, want 28", got)
 	}
 	h, err := target.currentHead(info.ID, last.LogID())
 	if err != nil || !h.ID.Equals(last.Value().Cid()) || h.Counter != 7 || app.calls.Load() != 8 {
@@ -400,6 +421,14 @@ func TestSyncPinnedTips(t *testing.T) {
 	if _, err := want.advance(page(2, 4, 7), 2); err != nil || len(want) != 0 {
 		t.Errorf("kept chasing moving head: %v %v", want, err)
 	}
+	want = nil
+	if _, err := want.advance(page(0, 2, 4), 4); err != nil {
+		t.Fatal(err)
+	}
+	final := page(2, 6, 7)
+	if more, err := want.advance(final, 4); err != nil || more || len(final[lid].records) != 2 || final[lid].counter != 4 {
+		t.Errorf("crossed pinned tip: len=%d counter=%d more=%v err=%v", len(final[lid].records), final[lid].counter, more, err)
+	}
 	// Both initial targets must be observed, even across different pages.
 	want = nil
 	for i, p := range []map[peer.ID]peerRecords{page(0, 2, 4, 7), page(2, 4, 7), page(4, 7, 7)} {
@@ -454,5 +483,30 @@ func TestSyncPinnedTips(t *testing.T) {
 	chain, err := n.getLocalRecords(ctx, info.ID, lid, cid.Undef, 4, 0)
 	if err != nil || len(chain) != 2 || chain[1].Cid() != sibling.Value().Cid() {
 		t.Fatalf("wrong branch: %v %v", chain, err)
+	}
+}
+
+func TestSyncInactivePageLimits(t *testing.T) {
+	n := makeNetwork(t).(*net)
+	defer n.Close()
+	info := createThread(t, context.Background(), n)
+	offsets := map[peer.ID]thread.Head{"done": {Counter: 4}, "pending": {Counter: 2}}
+	for _, targets := range []pullTargets{nil, {"pending": nil}} {
+		req, _, err := n.server.buildGetRecordsRequest(info.ID, offsets, 5000, targets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(req.Body.Logs) != 2 {
+			t.Fatal("log omitted")
+		}
+		for _, l := range req.Body.Logs {
+			want := int32(5000)
+			if targets != nil && l.LogID.ID == "done" {
+				want = 1
+			}
+			if l.Limit != want || l.Counter != offsets[l.LogID.ID].Counter {
+				t.Fatalf("wrong limit or cursor: %v", l)
+			}
+		}
 	}
 }

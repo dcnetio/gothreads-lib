@@ -114,8 +114,9 @@ func (s *server) getRecords(
 	tid thread.ID,
 	offsets map[peer.ID]thread.Head,
 	limit uint,
+	targets pullTargets,
 ) (map[peer.ID]peerRecords, error) {
-	req, sk, err := s.buildGetRecordsRequest(tid, offsets, limit)
+	req, sk, err := s.buildGetRecordsRequest(tid, offsets, limit, targets)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +146,7 @@ peersLoop:
 			defer wait.Done()
 			defer func() { <-slots }()
 			err := s.net.queueGetRecords.Call(pid, tid, func(_ context.Context, pid peer.ID, tid thread.ID) error {
-				records, err := s.getRecordsFromPeer(ctx, tid, pid, req, sk)
+				records, err := s.getRecordsFromPeer(ctx, tid, pid, req, sk, targets)
 				if err != nil {
 					return err
 				}
@@ -187,6 +188,7 @@ func (s *server) buildGetRecordsRequest(
 	tid thread.ID,
 	offsets map[peer.ID]thread.Head,
 	limit uint,
+	targets pullTargets,
 ) (req *pb.GetRecordsRequest, serviceKey *sym.Key, err error) {
 	serviceKey, err = s.net.store.ServiceKey(tid)
 	if err != nil {
@@ -199,10 +201,16 @@ func (s *server) buildGetRecordsRequest(
 
 	var pblgs = make([]*pb.GetRecordsRequest_Body_LogEntry, 0, len(offsets))
 	for lid, offset := range offsets {
+		// The protocol treats an omitted log or a zero limit as a request
+		// for a default page. Minimize replies for logs already completed.
+		pageLimit := limit
+		if _, active := targets[lid]; targets != nil && !active {
+			pageLimit = 1
+		}
 		pblgs = append(pblgs, &pb.GetRecordsRequest_Body_LogEntry{
 			LogID:   &pb.ProtoPeerID{ID: lid},
 			Offset:  &pb.ProtoCid{Cid: offset.ID},
-			Limit:   int32(limit),
+			Limit:   int32(pageLimit),
 			Counter: offset.Counter,
 		})
 	}
@@ -233,6 +241,7 @@ func (s *server) getRecordsFromPeer(
 	pid peer.ID,
 	req *pb.GetRecordsRequest,
 	serviceKey *sym.Key,
+	targets pullTargets,
 ) (map[peer.ID]peerRecords, error) {
 	log.Debugf("getting records from %s...", pid)
 	client, err := s.dialContext(ctx, pid)
@@ -265,6 +274,9 @@ func (s *server) getRecordsFromPeer(
 			return nil, errors.New("missing log identity in record page")
 		}
 		var logID = l.LogID.ID
+		if _, active := targets[logID]; targets != nil && !active {
+			continue
+		}
 		if _, exists := recs[logID]; exists {
 			return nil, errors.New("duplicate log in record page")
 		}

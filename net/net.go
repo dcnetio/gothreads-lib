@@ -598,9 +598,9 @@ type semaPull thread.ID
 func (t semaPull) Key() string { return "pull:" + string(t) }
 
 type timestampedRecord struct {
-	id                  cid.Cid
-	counter, createtime int64
-	logid               peer.ID
+	id         cid.Cid
+	createtime int64
+	logid      peer.ID
 }
 
 func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
@@ -647,7 +647,7 @@ func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		page, err := n.server.getRecords(ctx, peers, tid, offsets, n.conf.NetPullingLimit)
+		page, err := n.server.getRecords(ctx, peers, tid, offsets, n.conf.NetPullingLimit, expected)
 		if err != nil {
 			return err
 		}
@@ -690,7 +690,7 @@ func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
 						at = last
 					}
 					times[lid] = at
-					ordered = append(ordered, timestampedRecord{r.Cid(), prev.Counter, at, lid})
+					ordered = append(ordered, timestampedRecord{r.Cid(), at, lid})
 				}
 			}
 			if !connected {
@@ -725,13 +725,15 @@ func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
 			return err
 		}
 		r := tail[item.id]
+		staged := cid.Undef
 		if r == nil {
+			staged = item.id
 			r, err = n.localRecord(ctx, item.id, key)
 			if err != nil {
 				return err
 			}
 		}
-		if err = n.putRecords(ctx, tid, item.logid, []core.Record{r}, item.counter); err != nil {
+		if err = n.applyRecords(ctx, tid, item.logid, []core.Record{r}, staged); err != nil {
 			return err
 		}
 	}
@@ -1245,7 +1247,13 @@ func (n *net) PutRecord(ctx context.Context, id thread.ID, lid peer.ID, rec core
 }
 
 // putRecords adds existing records. This method is thread-safe.
-func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs []core.Record, counter int64) error {
+func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs []core.Record, _ int64) error {
+	return n.applyRecords(ctx, tid, lid, recs, cid.Undef)
+}
+
+// Only the sorted replay of a page staged by this pull may skip DAG writes.
+// Extra parents obtained during chain repair must still be persisted.
+func (n *net) applyRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs []core.Record, staged cid.Cid) error {
 	ctx, end, err := n.begin(ctx)
 	if err != nil {
 		return err
@@ -1261,7 +1269,7 @@ func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs [
 			return err
 		}
 	}
-	chain, head, err := n.loadRecords(ctx, tid, lid, recs, counter)
+	chain, head, err := n.loadRecords(ctx, tid, lid, recs, staged)
 	if err != nil {
 		return fmt.Errorf("loading records failed: %w", err)
 	} else if len(chain) == 0 {
@@ -1346,7 +1354,7 @@ func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs [
 			continue
 		}
 		if !record.Value().PrevID().Equals(current.ID) {
-			remaining, _, loadErr := n.loadRecords(ctx, tid, lid, []core.Record{record.Value()}, counter)
+			remaining, _, loadErr := n.loadRecords(ctx, tid, lid, []core.Record{record.Value()}, staged)
 			if loadErr != nil {
 				return loadErr
 			}
@@ -1360,8 +1368,10 @@ func (n *net) putRecords(ctx context.Context, tid thread.ID, lid peer.ID, recs [
 			return errors.New("log counter overflow")
 		}
 		updatedCounter = head.Counter + 1
-		if err := n.Add(ctx, record.Value()); err != nil {
-			return fmt.Errorf("adding record to the blockstore failed: %w", err)
+		if !record.Value().Cid().Equals(staged) {
+			if err := n.Add(ctx, record.Value()); err != nil {
+				return fmt.Errorf("adding record to the blockstore failed: %w", err)
+			}
 		}
 		acknowledged := false
 		commit := func(apply func() error) error {
@@ -1421,7 +1431,7 @@ func (n *net) loadRecords(
 	tid thread.ID,
 	lid peer.ID,
 	recs []core.Record,
-	counter int64,
+	staged cid.Cid,
 ) ([]core.ThreadRecord, thread.Head, error) {
 	if len(recs) == 0 {
 		return nil, thread.HeadUndef, errors.New("cannot load empty record chain")
@@ -1545,10 +1555,11 @@ func (n *net) loadRecords(
 		}
 
 		// store internal blocks locally, record envelope will be added by the caller after successful processing
-		if err = n.AddMany(ctx, []format.Node{event, header, body}); err != nil {
-			return nil, head, err
+		if !r.Cid().Equals(staged) {
+			if err = n.AddMany(ctx, []format.Node{event, header, body}); err != nil {
+				return nil, head, err
+			}
 		}
-
 		tRecords = append(tRecords, NewRecord(r, tid, lid))
 	}
 
@@ -1941,6 +1952,12 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 		return err
 	}
 	defer gate.Release()
+	// Keep the wire cursor independent of concurrent local pushes. Re-reading
+	// every log and address per page could also jump over a pinned CID.
+	offsets, _, err := n.threadOffsets(tid)
+	if err != nil {
+		return fmt.Errorf("getting offsets for thread %s failed: %w", tid, err)
+	}
 	var expected pullTargets
 	for {
 		if app, ok := n.getConnector(tid); ok {
@@ -1948,15 +1965,11 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 				return err
 			}
 		}
-		offsets, _, err := n.threadOffsets(tid)
-		if err != nil {
-			return fmt.Errorf("getting offsets for thread %s failed: %w", tid, err)
-		}
-		req, sk, err := n.server.buildGetRecordsRequest(tid, offsets, n.conf.NetPullingLimit)
+		req, sk, err := n.server.buildGetRecordsRequest(tid, offsets, n.conf.NetPullingLimit, expected)
 		if err != nil {
 			return err
 		}
-		recs, err := n.server.getRecordsFromPeer(ctx, tid, pid, req, sk)
+		recs, err := n.server.getRecordsFromPeer(ctx, tid, pid, req, sk, expected)
 		if err != nil {
 			return err
 		}
@@ -1969,9 +1982,15 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 			if len(rs.records) == 0 {
 				continue
 			}
-			last := rs.records[len(rs.records)-1].Cid()
-			if last.Equals(offsets[lid].ID) {
-				return errors.New("peer returned a record page without progress")
+			cursor := offsets[lid]
+			for _, r := range rs.records {
+				if !r.PrevID().Equals(cursor.ID) {
+					return fmt.Errorf("record page does not extend requested CID: %w", ErrRecordOffset)
+				}
+				if cursor.Counter == math.MaxInt64 {
+					return errors.New("log counter overflow")
+				}
+				cursor = thread.Head{ID: r.Cid(), Counter: cursor.Counter + 1}
 			}
 			if err := n.putRecords(ctx, tid, lid, rs.records, rs.counter); err != nil {
 				return err
@@ -1983,7 +2002,7 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 			if after.ID.Equals(offsets[lid].ID) {
 				return errors.New("peer page did not advance local head")
 			}
-
+			offsets[lid] = cursor
 		}
 		if !more {
 			return nil
@@ -2148,8 +2167,21 @@ func (targets *pullTargets) advance(page map[peer.ID]peerRecords, limit int) (bo
 			(*targets)[lid] = pending
 			continue
 		}
-		for _, r := range rs.records {
+		for i, r := range rs.records {
 			delete(pending, r.Cid())
+			if len(pending) == 0 {
+				// A busy writer may have extended this page past the pinned tip.
+				if extra := len(rs.records) - i - 1; extra > 0 {
+					rs.records = rs.records[:i+1]
+					if rs.counter >= int64(extra) {
+						rs.counter -= int64(extra)
+					} else {
+						rs.counter = thread.CounterUndef
+					}
+					page[lid] = rs
+				}
+				break
+			}
 		}
 		if len(pending) == 0 {
 			delete(*targets, lid)
