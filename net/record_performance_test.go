@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	lstore "github.com/dcnetio/gothreads-lib/core/logstore"
 	core "github.com/dcnetio/gothreads-lib/core/net"
 	"github.com/dcnetio/gothreads-lib/core/thread"
 	pb "github.com/dcnetio/gothreads-lib/net/pb"
@@ -96,6 +97,15 @@ func TestSyncIndexedPageCost(t *testing.T) {
 	// Pre-index logs must resume after the scan budget, even across requests.
 	if err := n.store.ClearMetadata(info.ID); err != nil {
 		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		b.reads.Store(0)
+		if err := n.putRecords(ctx, info.ID, lid, []core.Record{duplicate}, 10000); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && b.reads.Load() != 114 || i == 1 && b.reads.Load() != 0 {
+			t.Fatalf("legacy retransmit %d read %d blocks", i, b.reads.Load())
+		}
 	}
 	b.reads.Store(0)
 	if _, err := n.getLocalRecords(ctx, info.ID, lid, cid.Undef, 1, 0); !errors.Is(err, ErrRecordScanBudget) || b.reads.Load() != maxScanBatches*scanBatchSize {
@@ -328,14 +338,121 @@ func TestSyncMissingContinuation(t *testing.T) {
 		t.Fatal(err)
 	}
 	lid := a.LogID()
-	want := map[peer.ID]cid.Cid{lid: b.Value().Cid()}
-	if err := checkContinuation(want, nil); err == nil {
+	want := pullTargets{lid: {b.Value().Cid(): {}}}
+	if _, err := want.advance(nil, 2); err == nil {
 		t.Fatal("missing page accepted")
 	}
-	if err := checkContinuation(want, map[peer.ID]peerRecords{lid: {records: []core.Record{a.Value()}}}); err == nil {
+	if _, err := want.advance(map[peer.ID]peerRecords{lid: {records: []core.Record{a.Value()}}}, 2); err == nil {
 		t.Fatal("incomplete page accepted")
 	}
-	if err := checkContinuation(want, map[peer.ID]peerRecords{lid: {records: []core.Record{b.Value()}}}); err != nil || len(want) != 0 {
+	if _, err := want.advance(map[peer.ID]peerRecords{lid: {records: []core.Record{b.Value()}}}, 2); err != nil || len(want) != 0 {
 		t.Fatal("complete page rejected")
+	}
+}
+
+func TestSyncPinnedTips(t *testing.T) {
+	n := makeNetwork(t).(*net)
+	defer n.Close()
+	ctx := context.Background()
+	info := createThread(t, ctx, n)
+	body, err := cbornode.WrapObject(map[string]interface{}{"message": "tips"}, mh.SHA2_256, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lid peer.ID
+	var records []core.Record
+	for i := 0; i < 7; i++ {
+		r, err := n.CreateRecord(ctx, info.ID, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lid = r.LogID()
+		records = append(records, r.Value())
+	}
+	page := func(from, to int, tips ...int) map[peer.ID]peerRecords {
+		c := newRecordCollector()
+		for _, r := range records[from:to] {
+			c.Store(lid, r)
+		}
+		c.UpdateHeadCounter(lid, int64(to))
+		for _, tip := range tips {
+			c.expect(lid, records[tip-1].Cid())
+		}
+		out, err := c.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, tips := range [][]int{{4, 7, 4}, {7, 4, 7}} {
+		var want pullTargets
+		if _, err := want.advance(page(0, 2, tips...), 2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := want.advance(page(2, 4, 4), 2); err == nil {
+			t.Error("lost longer peer without error")
+		}
+	}
+	var want pullTargets
+	if _, err := want.advance(page(0, 2, 4), 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := want.advance(page(2, 4, 7), 2); err != nil || len(want) != 0 {
+		t.Errorf("kept chasing moving head: %v %v", want, err)
+	}
+	// Both initial targets must be observed, even across different pages.
+	want = nil
+	for i, p := range []map[peer.ID]peerRecords{page(0, 2, 4, 7), page(2, 4, 7), page(4, 7, 7)} {
+		more, err := want.advance(p, 3)
+		if err != nil || more != (i < 2) {
+			t.Fatalf("page %d more=%v err=%v", i, more, err)
+		}
+	}
+	want = nil
+	legacy := page(0, 2)
+	rs := legacy[lid]
+	rs.advertised = false
+	legacy[lid] = rs
+	if more, err := want.advance(legacy, 2); err != nil || !more {
+		t.Fatal("legacy full page stopped early")
+	}
+	if more, err := want.advance(nil, 2); err != nil || more {
+		t.Fatal("legacy EOF rejected")
+	}
+	gate := n.semaphores.Get(semaThreadUpdate(info.ID))
+	gate.Acquire()
+	err = n.Store().SetHead(info.ID, lid, thread.Head{ID: records[0].Cid(), Counter: 1})
+	gate.Release()
+	if !errors.Is(err, lstore.ErrHeadConflict) {
+		t.Fatalf("busy reset: %v", err)
+	}
+	if err := n.store.SetHead(info.ID, lid, thread.Head{ID: records[0].Cid(), Counter: 9999}); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.putRecords(ctx, info.ID, lid, records[4:5], 5); err != nil {
+		t.Fatal(err)
+	}
+	head, err := n.currentHead(info.ID, lid)
+	if err != nil || !head.ID.Equals(records[4].Cid()) {
+		t.Errorf("old index suppressed descendant: %v %v", head, err)
+	}
+
+	// Rewind and append a sibling, then query an abandoned offset.
+	if err := n.Store().SetHead(info.ID, lid, thread.Head{ID: records[0].Cid(), Counter: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := n.CreateRecord(ctx, info.ID, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.getLocalRecords(ctx, info.ID, lid, records[2].Cid(), 1, 3); !errors.Is(err, ErrRecordOffset) {
+		t.Fatalf("orphan offset: %v", err)
+	}
+	if err := n.putRecords(ctx, info.ID, lid, records[3:4], 4); err == nil {
+		t.Fatal("orphan acknowledged")
+	}
+	chain, err := n.getLocalRecords(ctx, info.ID, lid, cid.Undef, 4, 0)
+	if err != nil || len(chain) != 2 || chain[1].Cid() != sibling.Value().Cid() {
+		t.Fatalf("wrong branch: %v %v", chain, err)
 	}
 }

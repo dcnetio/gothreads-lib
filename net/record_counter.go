@@ -15,16 +15,16 @@ import (
 const recordPointInterval int64 = 10000
 
 // A different key separates post-commit positions from legacy checkpoints. Single-segment metadata also survives hybrid store reopen.
-func positionKey(lid peer.ID, counter int64) string {
-	return fmt.Sprintf("sdk-position-v1:%s:%020d", lid.String(), counter)
+func positionKey(index string, counter int64) string {
+	return fmt.Sprintf("sdk-position-v1:%s:%020d", index, counter)
 }
 
-func (n *net) storePosition(tid thread.ID, lid peer.ID, counter int64, id cid.Cid) error {
-	return n.store.PutBytes(tid, positionKey(lid, counter), id.Bytes())
+func (n *net) storePosition(tid thread.ID, index string, counter int64, id cid.Cid) error {
+	return n.store.PutBytes(tid, positionKey(index, counter), id.Bytes())
 }
 
-func (n *net) committedSequence(tid thread.ID, lid peer.ID, counter int64) (cid.Cid, error) {
-	data, err := n.store.GetBytes(tid, positionKey(lid, counter))
+func (n *net) committedSequence(tid thread.ID, index string, counter int64) (cid.Cid, error) {
+	data, err := n.store.GetBytes(tid, positionKey(index, counter))
 	if err != nil || data == nil {
 		return cid.Undef, err
 	}
@@ -36,6 +36,7 @@ func (n *net) committedSequence(tid thread.ID, lid peer.ID, counter int64) (cid.
 type recordHint struct {
 	Head     thread.Head
 	Position int64
+	Ancestor cid.Cid // positive legacy membership proof for this exact head
 }
 
 type recordReadHints struct {
@@ -73,7 +74,7 @@ func (h *recordReadHints) put(k recordHint, value cid.Cid) {
 // A legacy sequence or checkpoint may be an orphan. Accept it only if a
 // committed forward link proves membership. The page must also join the
 // requested parent. Without a parent, use only post-commit positions.
-func (n *net) counterAnchor(ctx context.Context, tid thread.ID, lid peer.ID, head thread.Head, end int64, hasParent, usePoint bool) (thread.Head, error) {
+func (n *net) counterAnchor(ctx context.Context, tid thread.ID, lid peer.ID, index string, head thread.Head, end int64, hasParent, usePoint bool) (thread.Head, error) {
 	if end == head.Counter {
 		return head, nil
 	}
@@ -81,7 +82,7 @@ func (n *net) counterAnchor(ctx context.Context, tid thread.ID, lid peer.ID, hea
 		return thread.Head{ID: cached, Counter: end}, nil
 	}
 	lookup := func(pos int64, point bool) (cid.Cid, error) {
-		id, err := n.committedSequence(tid, lid, pos)
+		id, err := n.committedSequence(tid, index, pos)
 		if err != nil || id.Defined() || !hasParent {
 			return id, err
 		}
@@ -93,7 +94,7 @@ func (n *net) counterAnchor(ctx context.Context, tid thread.ID, lid peer.ID, hea
 		if err != nil || !id.Defined() {
 			return cid.Undef, nil
 		}
-		if !n.knownAncestor(ctx, tid, lid, id) {
+		if !n.knownAncestor(ctx, tid, index, id) {
 			return cid.Undef, ctx.Err()
 		}
 		return id, nil
@@ -126,7 +127,7 @@ func (n *net) counterAnchor(ctx context.Context, tid thread.ID, lid peer.ID, hea
 
 // Resolve (start, end] backwards from a committed endpoint. No historical
 // writes or writer lock on the normal tail, sequence or checkpoint paths.
-func (n *net) counterPage(ctx context.Context, tid thread.ID, lid peer.ID, head thread.Head, offset cid.Cid, start int64, limit int, key *sym.Key) ([]core.Record, error) {
+func (n *net) counterPage(ctx context.Context, tid thread.ID, lid peer.ID, index string, head thread.Head, offset cid.Cid, start int64, limit int, key *sym.Key) ([]core.Record, error) {
 	count := min(int64(limit), head.Counter-start)
 	end := start + count
 	counterOnly := !offset.Defined() && start > 0
@@ -134,7 +135,7 @@ func (n *net) counterPage(ctx context.Context, tid thread.ID, lid peer.ID, head 
 	if start == 0 && !offset.Defined() && end == head.Counter {
 		return nil, nil
 	}
-	anchor, err := n.counterAnchor(ctx, tid, lid, head, end, !counterOnly, start > 0)
+	anchor, err := n.counterAnchor(ctx, tid, lid, index, head, end, !counterOnly, start > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +149,7 @@ func (n *net) counterPage(ctx context.Context, tid thread.ID, lid peer.ID, head 
 			// only down to the required checkpoint, not all the way to genesis.
 			checkpoint := end + (recordPointInterval-end%recordPointInterval)%recordPointInterval
 			for range maxScanBatches {
-				id, more, err := n.scanRecordNext(ctx, tid, lid, cid.Undef, checkpoint)
+				id, more, err := n.scanRecordNext(ctx, tid, lid, index, cid.Undef, checkpoint)
 				if err != nil {
 					return nil, err
 				}

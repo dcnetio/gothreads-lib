@@ -151,8 +151,11 @@ peersLoop:
 				}
 				for lid, rs := range records {
 					collector.UpdateHeadCounter(lid, rs.counter)
-					if rs.more.Defined() {
-						collector.expect(lid, rs.more)
+					if !rs.advertised {
+						collector.markLegacy(lid)
+					}
+					for _, tip := range rs.tips {
+						collector.expect(lid, tip)
 					}
 					for _, record := range rs.records {
 						collector.Store(lid, record)
@@ -217,9 +220,10 @@ func (s *server) buildGetRecordsRequest(
 }
 
 type peerRecords struct {
-	records []core.Record
-	counter int64
-	more    cid.Cid // advertised log head beyond this page, if any
+	records    []core.Record
+	counter    int64
+	tips       []cid.Cid // advertised heads still beyond this page
+	advertised bool      // distinguish a complete page from legacy replies without a head
 }
 
 // Send GetRecords request to a certain peer.
@@ -320,8 +324,12 @@ func (s *server) getRecordsFromPeer(
 			counter = l.Log.Counter
 		}
 		// Newly discovered logs can use a smaller remote page size.
+		var tips []cid.Cid
+		if more.Defined() {
+			tips = []cid.Cid{more}
+		}
 		recs[logID] = peerRecords{
-			more:    more,
+			tips: tips, advertised: l.Log != nil && l.Log.Head != nil && l.Log.Head.Cid.Defined(),
 			records: records,
 			counter: counter,
 		}

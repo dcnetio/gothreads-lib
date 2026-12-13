@@ -26,32 +26,37 @@ var ErrRecordScanBudget = errors.New("committed index scan paused; retry this pa
 
 var ErrRecordOffset = errors.New("record offset is outside the committed log history")
 
-func recordPrefix(lid peer.ID) string { return "sdk-next-v1:" + lid.String() + ":" }
+func recordPrefix(index string) string { return "sdk-next-v1:" + index + ":" }
 
-func recordNextKey(lid peer.ID, parent cid.Cid) string {
-	return recordPrefix(lid) + parent.String()
+func recordNextKey(index string, parent cid.Cid) string {
+	return recordPrefix(index) + parent.String()
 }
 
 // Only committed writers and scans anchored at a committed head populate this
 // namespace. Keep keys in one path segment for logstore DumpMeta/RestoreMeta.
 // Legacy counter indexes may contain uncommitted siblings.
-func (n *net) storeNext(tid thread.ID, lid peer.ID, record core.Record, counter int64) error {
+func (n *net) storeNext(tid thread.ID, index string, record core.Record, counter int64) error {
 	value := binary.BigEndian.AppendUint64(nil, uint64(counter))
-	return n.store.PutBytes(tid, recordNextKey(lid, record.PrevID()), append(value, record.Cid().Bytes()...))
+	return n.store.PutBytes(tid, recordNextKey(index, record.PrevID()), append(value, record.Cid().Bytes()...))
 }
 
 func (n *net) cacheCommittedRecord(tid thread.ID, lid peer.ID, record core.Record, counter int64) {
+	index, err := n.writeIndexName(tid, lid)
+	if err != nil {
+		log.Errorf("reading index epoch: %v", err)
+		return
+	}
 	// Written only after SetHead. Unlike seq/ entries created by old writers,
 	// these positions cannot refer to a sibling left behind by a failed commit.
 	if counter > 0 && counter%recordPointInterval == 0 {
-		if err := n.storePosition(tid, lid, counter, record.Cid()); err != nil {
+		if err := n.storePosition(tid, index, counter, record.Cid()); err != nil {
 			log.Errorf("indexing committed counter %d: %v", counter, err)
 		}
 		if err := n.SetThreadLogPoint(tid, lid, counter, record.Cid()); err != nil {
 			log.Errorf("indexing committed checkpoint %d: %v", counter, err)
 		}
 	}
-	if err := n.storeNext(tid, lid, record, counter); err != nil {
+	if err := n.storeNext(tid, index, record, counter); err != nil {
 		// Head is already committed. A later cold read can rebuild the cache.
 		log.Errorf("indexing committed record %s: %v", record.Cid(), err)
 	}
@@ -110,10 +115,10 @@ type recordIndexScan struct {
 // Release the writer semaphore between batches so long legacy scans allow
 // appends and deletion to proceed. Each batch reloads head and scan metadata
 // under the semaphore, including after a thread was deleted and recreated.
-func (n *net) buildRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, offset cid.Cid, batches *int64) (cid.Cid, error) {
+func (n *net) buildRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, index string, offset cid.Cid, batches *int64) (cid.Cid, error) {
 	for *batches > 0 {
 		*batches--
-		next, more, err := n.scanRecordNext(ctx, tid, lid, offset, 0)
+		next, more, err := n.scanRecordNext(ctx, tid, lid, index, offset, 0)
 		if err != nil || !more {
 			return next, err
 		}
@@ -121,7 +126,7 @@ func (n *net) buildRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, o
 	return cid.Undef, ErrRecordScanBudget
 }
 
-func (n *net) scanRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, offset cid.Cid, checkpoint int64) (next cid.Cid, more bool, err error) {
+func (n *net) scanRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, index string, offset cid.Cid, checkpoint int64) (next cid.Cid, more bool, err error) {
 	sem := n.semaphores.Get(semaThreadUpdate(tid))
 	if err := sem.AcquireContext(ctx); err != nil {
 		return cid.Undef, false, err
@@ -131,9 +136,16 @@ func (n *net) scanRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, of
 	if err != nil || offset.Equals(head.ID) || !head.ID.Defined() {
 		return cid.Undef, false, err
 	}
-	prefix := recordPrefix(lid)
+	current, err := n.indexName(tid, lid)
+	if err != nil {
+		return cid.Undef, false, err
+	}
+	if current != index {
+		return cid.Undef, false, ErrRecordOffset
+	}
+	prefix := recordPrefix(index)
 	if checkpoint > 0 {
-		if id, err := n.committedSequence(tid, lid, checkpoint); err != nil || id.Defined() {
+		if id, err := n.committedSequence(tid, index, checkpoint); err != nil || id.Defined() {
 			return id, false, err
 		}
 	} else if next, err := n.recordNext(tid, prefix, offset); err != nil || next.Defined() {
@@ -209,7 +221,7 @@ func (n *net) scanRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, of
 			return cid.Undef, false, ErrRecordOffset
 		}
 		if checkpoint > 0 && scan.Position == checkpoint {
-			return scan.Cursor, false, n.storePosition(tid, lid, checkpoint, scan.Cursor)
+			return scan.Cursor, false, n.storePosition(tid, index, checkpoint, scan.Cursor)
 		}
 		if scan.Cursor.Equals(scan.Base) {
 			scan.Base = scan.Tip
@@ -224,12 +236,12 @@ func (n *net) scanRecordNext(ctx context.Context, tid thread.ID, lid peer.ID, of
 		if err != nil {
 			return cid.Undef, false, err
 		}
-		if err := n.storeNext(tid, lid, record, scan.Position); err != nil {
+		if err := n.storeNext(tid, index, record, scan.Position); err != nil {
 			return cid.Undef, false, err
 		}
 		if scan.Position > 0 {
 			if scan.Position%recordPointInterval == 0 {
-				if err := n.storePosition(tid, lid, scan.Position, scan.Cursor); err != nil {
+				if err := n.storePosition(tid, index, scan.Position, scan.Cursor); err != nil {
 					return cid.Undef, false, err
 				}
 			}
@@ -259,9 +271,24 @@ func (n *net) readRecordPage(ctx context.Context, tid thread.ID, lid peer.ID, of
 	if limit <= 0 || limit > maxPullPage {
 		return nil, errors.New("record limit is out of range")
 	}
+	revision := n.indexRevision.Load()
+	index, err := n.indexName(tid, lid)
+	if err != nil {
+		return nil, err
+	}
 	head, err := n.currentHead(tid, lid)
 	if err != nil {
 		return nil, err
+	}
+	// Never combine a pre-reset index with a post-reset head.
+	if revision != n.indexRevision.Load() {
+		current, err := n.indexName(tid, lid)
+		if err != nil {
+			return nil, err
+		}
+		if current != index {
+			return nil, ErrRecordOffset
+		}
 	}
 	if !head.ID.Defined() || offset.Equals(head.ID) {
 		return nil, nil
@@ -270,14 +297,14 @@ func (n *net) readRecordPage(ctx context.Context, tid thread.ID, lid peer.ID, of
 	if err != nil {
 		return nil, err
 	}
-	prefix := recordPrefix(lid)
+	prefix := recordPrefix(index)
 	counter := *start
 	if !offset.Defined() && (counter <= 0 || counter >= head.Counter) {
 		counter = 0
 		*start = 0
 	}
 	if !offset.Defined() && counter > 0 {
-		page, seekErr := n.counterPage(ctx, tid, lid, head, offset, counter, limit, serviceKey)
+		page, seekErr := n.counterPage(ctx, tid, lid, index, head, offset, counter, limit, serviceKey)
 		if !errors.Is(seekErr, ErrRecordOffset) {
 			return page, seekErr
 		}
@@ -302,7 +329,7 @@ func (n *net) readRecordPage(ctx context.Context, tid thread.ID, lid peer.ID, of
 			// page. Seek only the suffix, joining it to the last verified CID.
 			consumed := int64(len(records))
 			if counter >= 0 && head.Counter > counter && consumed < head.Counter-counter {
-				page, seekErr := n.counterPage(ctx, tid, lid, head, cursor, counter+consumed, limit-len(records), serviceKey)
+				page, seekErr := n.counterPage(ctx, tid, lid, index, head, cursor, counter+consumed, limit-len(records), serviceKey)
 				if seekErr != nil {
 					return nil, seekErr
 				}
@@ -311,7 +338,7 @@ func (n *net) readRecordPage(ctx context.Context, tid thread.ID, lid peer.ID, of
 					return append(records, page...), nil
 				}
 			}
-			next, err = n.buildRecordNext(ctx, tid, lid, cursor, &batches)
+			next, err = n.buildRecordNext(ctx, tid, lid, index, cursor, &batches)
 			if err != nil {
 				return nil, err
 			}
@@ -346,11 +373,16 @@ func (n *net) readRecordPage(ctx context.Context, tid thread.ID, lid peer.ID, of
 	return records, nil
 }
 
-func (n *net) knownAncestor(ctx context.Context, tid thread.ID, lid peer.ID, target cid.Cid) bool {
+func (n *net) indexedAncestor(ctx context.Context, tid thread.ID, lid peer.ID, target cid.Cid) bool {
+	index, err := n.indexName(tid, lid)
+	return err == nil && n.knownAncestor(ctx, tid, index, target)
+}
+
+func (n *net) knownAncestor(ctx context.Context, tid thread.ID, index string, target cid.Cid) bool {
 	if !target.Defined() || ctx.Err() != nil {
 		return false
 	}
-	child, err := n.recordNext(tid, recordPrefix(lid), target)
+	child, err := n.recordNext(tid, recordPrefix(index), target)
 	if err != nil || !child.Defined() {
 		return false
 	}

@@ -19,6 +19,7 @@ type linkedRecord interface {
 type recordCollector struct {
 	rs       map[peer.ID]*recordSequence
 	tips     map[peer.ID][]cid.Cid
+	legacy   map[peer.ID]bool
 	counters map[peer.ID]int64
 	lock     sync.Mutex
 }
@@ -28,6 +29,15 @@ func newRecordCollector() *recordCollector {
 		rs:       make(map[peer.ID]*recordSequence),
 		counters: make(map[peer.ID]int64),
 	}
+}
+
+func (r *recordCollector) markLegacy(lid peer.ID) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if r.legacy == nil {
+		r.legacy = make(map[peer.ID]bool)
+	}
+	r.legacy[lid] = true
 }
 
 func (r *recordCollector) expect(lid peer.ID, tip cid.Cid) {
@@ -93,14 +103,13 @@ func (r *recordCollector) List() (map[peer.ID]peerRecords, error) {
 			casted[i] = ordered[i].(core.Record)
 		}
 		// Another peer may already have supplied the remaining records.
-		var missing cid.Cid
+		var missing []cid.Cid
 		for _, tip := range r.tips[id] {
 			if _, ok := seq.set[tip]; !ok {
-				missing = tip
-				break
+				missing = append(missing, tip)
 			}
 		}
-		logSeqs[id] = peerRecords{more: missing,
+		logSeqs[id] = peerRecords{tips: missing, advertised: !r.legacy[id],
 			records: casted,
 			counter: counter,
 		}

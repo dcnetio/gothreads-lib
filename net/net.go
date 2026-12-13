@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dcnetio/gothreads-lib/broadcast"
@@ -88,14 +89,16 @@ func (t semaRecordApply) Key() string { return "apply:" + string(t) }
 
 // net is an implementation of app.Net.
 type net struct {
-	conf        Config
-	recordHints recordReadHints
-	readers     chan struct{}
-	lifecycle   sync.Mutex
-	active      sync.WaitGroup
-	closing     bool
-	closeOnce   sync.Once
-	closeErr    error
+	conf          Config
+	recordHints   recordReadHints
+	indexRevision atomic.Uint64
+	defaultIndex  atomic.Pointer[defaultLogIndex]
+	readers       chan struct{}
+	lifecycle     sync.Mutex
+	active        sync.WaitGroup
+	closing       bool
+	closeOnce     sync.Once
+	closeErr      error
 
 	format.DAGService
 	host   host.Host
@@ -180,7 +183,6 @@ func NewNetwork(
 		DAGService:      ds,
 		host:            h,
 		bstore:          bstore,
-		store:           ls,
 		rpc:             grpc.NewServer(serverOptions...),
 		bus:             broadcast.NewBroadcaster(EventBusCapacity),
 		connectors:      make(map[thread.ID]*app.Connector),
@@ -192,6 +194,7 @@ func NewNetwork(
 		threadExternal:  threadExtern,
 	}
 
+	n.store = &indexedLogstore{Logstore: ls, n: n}
 	err := n.migrateHeadsIfNeeded(ctx, ls)
 	if err != nil {
 		return nil, err
@@ -231,6 +234,10 @@ func (n *net) countRecords(ctx context.Context, tid thread.ID, lid peer.ID, rid 
 		return 0, err
 	}
 
+	index, err := n.indexName(tid, lid)
+	if err != nil {
+		return 0, err
+	}
 	var remote context.Context
 	seen := make(map[cid.Cid]struct{})
 	for cursor.Defined() {
@@ -256,7 +263,7 @@ func (n *net) countRecords(ctx context.Context, tid thread.ID, lid peer.ID, rid 
 			}
 		}
 		// A counter-less legacy head may still have a committed prefix.
-		if next, pos, err := n.recordLink(tid, recordPrefix(lid), r.PrevID()); err == nil && next.Equals(cursor) && pos > 0 && pos <= math.MaxInt64-counter {
+		if next, pos, err := n.recordLink(tid, recordPrefix(index), r.PrevID()); err == nil && next.Equals(cursor) && pos > 0 && pos <= math.MaxInt64-counter {
 			return counter + pos, nil
 		}
 		cursor = r.PrevID()
@@ -635,7 +642,7 @@ func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
 	var ordered []timestampedRecord
 	var tail map[cid.Cid]core.Record
 	times := make(map[peer.ID]int64)
-	expected := make(map[peer.ID]cid.Cid)
+	var expected pullTargets
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -644,16 +651,9 @@ func (n *net) pullThread(ctx context.Context, tid thread.ID) error {
 		if err != nil {
 			return err
 		}
-		if err := checkContinuation(expected, page); err != nil {
+		more, err := expected.advance(page, int(n.conf.NetPullingLimit))
+		if err != nil {
 			return err
-		}
-
-		more := false
-		for _, rs := range page {
-			if rs.more.Defined() || len(rs.records) >= int(n.conf.NetPullingLimit) {
-				more = true
-				break
-			}
 		}
 		// Most refreshes have a single short page. Keep just that page in
 		// memory to avoid writing and reloading those events twice.
@@ -1436,7 +1436,7 @@ func (n *net) loadRecords(
 		supplied[record.Cid()] = record
 	}
 	last := recs[len(recs)-1]
-	if last.Cid().Equals(head.ID) || (head.ID.Defined() && !last.PrevID().Equals(head.ID) && n.knownAncestor(ctx, tid, lid, last.Cid())) {
+	if last.Cid().Equals(head.ID) || (head.ID.Defined() && !recs[0].PrevID().Equals(head.ID) && !last.PrevID().Equals(head.ID) && n.indexedAncestor(ctx, tid, lid, last.Cid())) {
 		return nil, head, nil
 	}
 	logpk, err := n.store.PubKey(tid, lid)
@@ -1451,6 +1451,10 @@ func (n *net) loadRecords(
 	// Legacy retransmits lack forward indexes. Prove membership locally
 	// before trying to fetch parents of an already acknowledged record.
 	if head.ID.Defined() && !recs[0].PrevID().Equals(head.ID) {
+		proof := recordHint{Head: head, Ancestor: last.Cid()}
+		if n.recordHints.get(proof).Defined() {
+			return nil, head, nil
+		}
 		if present, err := n.bstore.Has(ctx, last.Cid()); err != nil {
 			return nil, head, err
 		} else if present {
@@ -1469,6 +1473,7 @@ func (n *net) loadRecords(
 				}
 				cursor = r.PrevID()
 				if cursor.Equals(last.Cid()) {
+					n.recordHints.put(proof, cursor)
 					return nil, head, nil
 				}
 			}
@@ -1936,7 +1941,7 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 		return err
 	}
 	defer gate.Release()
-	expected := make(map[peer.ID]cid.Cid)
+	var expected pullTargets
 	for {
 		if app, ok := n.getConnector(tid); ok {
 			if err := app.CheckSyncReady(); err != nil {
@@ -1955,11 +1960,11 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 		if err != nil {
 			return err
 		}
-		if err := checkContinuation(expected, recs); err != nil {
+		more, err := expected.advance(recs, int(n.conf.NetPullingLimit))
+		if err != nil {
 			return err
 		}
 
-		more := false
 		for lid, rs := range recs {
 			if len(rs.records) == 0 {
 				continue
@@ -1978,9 +1983,7 @@ func (n *net) updateRecordsFromPeer(ctx context.Context, pid peer.ID, tid thread
 			if after.ID.Equals(offsets[lid].ID) {
 				return errors.New("peer page did not advance local head")
 			}
-			if rs.more.Defined() || len(rs.records) >= int(n.conf.NetPullingLimit) {
-				more = true
-			}
+
 		}
 		if !more {
 			return nil
@@ -2104,30 +2107,55 @@ func (n *net) Exchange(ctx context.Context, tid thread.ID) error {
 	return nil
 }
 
-// Retain a promised tip until a subsequent page contains it. A shorter
-// reply from a lagging backup must not make a partial pull look complete.
-func checkContinuation(expected map[peer.ID]cid.Cid, page map[peer.ID]peerRecords) error {
-	for lid, tip := range expected {
+// Pin the first merged response. Later writes and new logs belong to the
+// next pull. A nil set denotes a legacy full page with no advertised head.
+type pullTargets map[peer.ID]map[cid.Cid]struct{}
+
+func (targets *pullTargets) advance(page map[peer.ID]peerRecords, limit int) (bool, error) {
+	first := *targets == nil
+	if first {
+		*targets = make(pullTargets)
+	}
+	for lid, pending := range *targets {
 		rs := page[lid]
-		if len(rs.records) == 0 {
-			return errors.New("missing continuation of advertised log")
+		if len(rs.records) > 0 {
+			continue
 		}
-		for _, r := range rs.records {
-			if r.Cid().Equals(tip) {
-				delete(expected, lid)
-				break
-			}
+		if len(pending) > 0 {
+			return false, errors.New("missing continuation of advertised log")
 		}
-		if _, missing := expected[lid]; missing && !rs.more.Defined() {
-			return errors.New("record page stopped before advertised head")
-		}
+		delete(*targets, lid)
 	}
 	for lid, rs := range page {
-		if rs.more.Defined() {
-			if _, waiting := expected[lid]; !waiting {
-				expected[lid] = rs.more
+		pending, active := (*targets)[lid]
+		if !first && !active {
+			delete(page, lid)
+			continue
+		}
+		if pending == nil {
+			if len(rs.tips) == 0 {
+				if !rs.advertised && len(rs.records) >= limit {
+					(*targets)[lid] = nil
+				} else {
+					delete(*targets, lid)
+				}
+				continue
 			}
+			pending = make(map[cid.Cid]struct{}, len(rs.tips))
+			for _, tip := range rs.tips {
+				pending[tip] = struct{}{}
+			}
+			(*targets)[lid] = pending
+			continue
+		}
+		for _, r := range rs.records {
+			delete(pending, r.Cid())
+		}
+		if len(pending) == 0 {
+			delete(*targets, lid)
+		} else if len(rs.tips) == 0 && (rs.advertised || len(rs.records) < limit) {
+			return false, errors.New("record page stopped before advertised head")
 		}
 	}
-	return nil
+	return len(*targets) > 0, nil
 }
