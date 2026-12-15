@@ -86,6 +86,10 @@ type Options struct {
 	// GcInterval.
 	GcSleep time.Duration
 
+	// RemoteOpenTimeout limits provisioning, including cold opens after restart.
+	// Zero uses DefaultRemoteOpenTimeout. Local datastores ignore this option.
+	RemoteOpenTimeout time.Duration
+
 	badger.Options
 }
 
@@ -118,7 +122,13 @@ var _ dsextensions.TxnExt = (*txn)(nil)
 //
 // DO NOT set the Dir and/or ValuePath fields of opt, they will be set for you.
 func NewDatastore(path string, options *Options) (*Datastore, error) {
-	if remote, matched, err := newConfiguredRemote(path, options); matched {
+	return NewDatastoreContext(context.Background(), path, options)
+}
+
+// NewDatastoreContext uses ctx to cancel remote startup. Local Badger opens
+// cannot be interrupted once started.
+func NewDatastoreContext(ctx context.Context, path string, options *Options) (*Datastore, error) {
+	if remote, matched, err := newConfiguredRemote(ctx, path, options); matched {
 		if err != nil {
 			return nil, err
 		}

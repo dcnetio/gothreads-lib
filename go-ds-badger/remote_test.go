@@ -62,9 +62,12 @@ func TestTEERemoteEndpointAttemptsConnectionAfterIdentitySetup(t *testing.T) {
 	remoteIdentity.Unlock()
 	originalDial := remoteDialAndAttestMode
 	dialErr := errors.New("test dial reached")
-	remoteDialAndAttestMode = func(_ context.Context, socket string, _, signature []byte, enclaveID, mode string) (*remoteClient, error) {
+	remoteDialAndAttestMode = func(_ context.Context, socket string, _, signature []byte, enclaveID, mode string, openTimeout time.Duration) (*remoteClient, error) {
 		if socket != "/run/dcnetio/badger-service.sock" || mode != "tee" || enclaveID != strings.Repeat("1", 64) || !bytes.Equal(signature, []byte("test-signature")) {
 			t.Fatalf("unexpected TEE endpoint args: socket=%s mode=%s enclaveID=%s", socket, mode, enclaveID)
+		}
+		if openTimeout != DefaultRemoteOpenTimeout {
+			t.Fatalf("default open timeout = %s, want %s", openTimeout, DefaultRemoteOpenTimeout)
 		}
 		return nil, dialErr
 	}
@@ -84,19 +87,19 @@ func TestTEERemoteEndpointAttemptsConnectionAfterIdentitySetup(t *testing.T) {
 
 	options := DefaultOptions
 	options.EncryptionKey = make([]byte, 32)
-	_, matched, err := newConfiguredRemote("/tmp/ipfslite", &options)
+	_, matched, err := newConfiguredRemote(context.Background(), "/tmp/ipfslite", &options)
 	if !matched {
 		t.Fatal("configured remote path did not match")
 	}
 	if !errors.Is(err, dialErr) {
 		t.Fatalf("TEE endpoint was rejected before dialing service: %v", err)
 	}
-	_, matched, err = newConfiguredRemote("/tmp/wrong-ipfslite", &options)
+	_, matched, err = newConfiguredRemote(context.Background(), "/tmp/wrong-ipfslite", &options)
 	if !matched || err == nil {
 		t.Fatal("encrypted path mismatch allowed local fallback")
 	}
 	options.EncryptionKey = nil
-	_, matched, err = newConfiguredRemote("/tmp/logstore", &options)
+	_, matched, err = newConfiguredRemote(context.Background(), "/tmp/logstore", &options)
 	if matched || err != nil {
 		t.Fatalf("unencrypted local store was intercepted: %v", err)
 	}
@@ -116,7 +119,7 @@ func TestNativeRemoteEndpointDoesNotRequireEnclaveIdentity(t *testing.T) {
 	remoteEndpoint.storePath = "/tmp/ipfslite"
 	remoteEndpoint.socketPath = "/run/dcnetio/badger-service.sock"
 	remoteEndpoint.Unlock()
-	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string) (*remoteClient, error) {
+	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string, time.Duration) (*remoteClient, error) {
 		return nil, errors.New("test dial")
 	}
 	t.Cleanup(func() {
@@ -132,7 +135,7 @@ func TestNativeRemoteEndpointDoesNotRequireEnclaveIdentity(t *testing.T) {
 
 	options := DefaultOptions
 	options.EncryptionKey = make([]byte, 32)
-	_, matched, err := newConfiguredRemote("/tmp/ipfslite", &options)
+	_, matched, err := newConfiguredRemote(context.Background(), "/tmp/ipfslite", &options)
 	if !matched || !strings.Contains(err.Error(), "test dial") {
 		t.Fatalf("native endpoint required identity or bypassed incomplete guard: matched=%t err=%v", matched, err)
 	}
@@ -153,7 +156,7 @@ func TestRemoteRoutingDoesNotCreateLocalFallback(t *testing.T) {
 	remotePath := filepath.Join(root, "ipfslite")
 	ConfigureRemoteNativeEndpoint(true, "", remotePath)
 	dialErr := errors.New("service unavailable")
-	remoteDialAndAttestMode = func(_ context.Context, socket string, _, _ []byte, _, mode string) (*remoteClient, error) {
+	remoteDialAndAttestMode = func(_ context.Context, socket string, _, _ []byte, _, mode string, _ time.Duration) (*remoteClient, error) {
 		if socket != defaultRemoteSocket || mode != "native" {
 			t.Fatalf("unexpected endpoint: %s %s", socket, mode)
 		}
@@ -468,10 +471,10 @@ func TestRemoteReattestationSingleflightRetriesReads(t *testing.T) {
 	recoveredConn, closeRecovered := newRemoteTestConnection(t, recovered)
 	defer closeRecovered()
 
-	originalDial := remoteDialAndAttest
-	defer func() { remoteDialAndAttest = originalDial }()
+	originalDial := remoteDialAndAttestMode
+	defer func() { remoteDialAndAttestMode = originalDial }()
 	var attestations atomic.Int32
-	remoteDialAndAttest = func(context.Context, string, []byte, []byte, string) (*remoteClient, error) {
+	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string, time.Duration) (*remoteClient, error) {
 		attestations.Add(1)
 		return &remoteClient{conn: recoveredConn, client: pb.NewDatastoreClient(recoveredConn), sessionID: "new-session", aead: aead, engineKey: make([]byte, 32)}, nil
 	}
@@ -518,9 +521,9 @@ func TestRemoteMutationReattestationUsesStatusWithoutReplay(t *testing.T) {
 	recoveredConn, closeRecovered := newRemoteTestConnection(t, recovered)
 	defer closeRecovered()
 
-	originalDial := remoteDialAndAttest
-	defer func() { remoteDialAndAttest = originalDial }()
-	remoteDialAndAttest = func(context.Context, string, []byte, []byte, string) (*remoteClient, error) {
+	originalDial := remoteDialAndAttestMode
+	defer func() { remoteDialAndAttestMode = originalDial }()
+	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string, time.Duration) (*remoteClient, error) {
 		return &remoteClient{conn: recoveredConn, client: pb.NewDatastoreClient(recoveredConn), sessionID: "new-session", aead: aead, engineKey: make([]byte, 32)}, nil
 	}
 	remote := &remoteClient{
@@ -548,9 +551,9 @@ func TestRemotePendingMutationReattestationRetriesDurableStatus(t *testing.T) {
 	recoveredConn, closeRecovered := newRemoteTestConnection(t, recovered)
 	defer closeRecovered()
 
-	originalDial := remoteDialAndAttest
-	defer func() { remoteDialAndAttest = originalDial }()
-	remoteDialAndAttest = func(context.Context, string, []byte, []byte, string) (*remoteClient, error) {
+	originalDial := remoteDialAndAttestMode
+	defer func() { remoteDialAndAttestMode = originalDial }()
+	remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string, time.Duration) (*remoteClient, error) {
 		return &remoteClient{conn: recoveredConn, client: pb.NewDatastoreClient(recoveredConn), sessionID: "new-session", aead: aead, engineKey: make([]byte, 32)}, nil
 	}
 	digest, err := protocol.MutationPayloadDigest(pb.MutationKind_MUTATION_KIND_PUT, []byte("/key"), []byte("value"), 0)
@@ -1631,9 +1634,9 @@ func TestRemoteUnaryMutationSessionReplacementRecovery(t *testing.T) {
 			defer closeOld()
 			newConn, closeNew := newRemoteTestConnection(t, replacement)
 			defer closeNew()
-			originalDial := remoteDialAndAttest
-			defer func() { remoteDialAndAttest = originalDial }()
-			remoteDialAndAttest = func(context.Context, string, []byte, []byte, string) (*remoteClient, error) {
+			originalDial := remoteDialAndAttestMode
+			defer func() { remoteDialAndAttestMode = originalDial }()
+			remoteDialAndAttestMode = func(context.Context, string, []byte, []byte, string, string, time.Duration) (*remoteClient, error) {
 				return &remoteClient{conn: newConn, client: pb.NewDatastoreClient(newConn), sessionID: "new-session", aead: aead, engineKey: make([]byte, 32)}, nil
 			}
 			remote := &remoteClient{conn: oldConn, client: pb.NewDatastoreClient(oldConn), sessionID: "old-session", aead: aead,

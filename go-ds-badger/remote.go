@@ -32,6 +32,10 @@ import (
 
 const defaultRemoteSocket = "/run/dcnetio/badger-service.sock"
 const remoteCleanupTimeout = 5 * time.Second
+const remoteHandshakeTimeout = 30 * time.Second
+
+// DefaultRemoteOpenTimeout covers the provisioning RPC, including cold opens.
+const DefaultRemoteOpenTimeout = 2 * time.Hour
 
 var (
 	ErrBadgerServiceIdentityNotConfigured = errors.New("Badger Service enclave ID is not configured")
@@ -58,7 +62,6 @@ var remoteEndpoint struct {
 	storePath       string
 }
 
-var remoteDialAndAttest = dialAndAttestContext
 var remoteDialAndAttestMode = dialAndAttestModeContext
 
 var errRemoteSessionReplaced = errors.New("remote Badger session was replaced")
@@ -114,6 +117,7 @@ type remoteClient struct {
 	clientSignature  []byte
 	serviceEnclaveID string
 	native           bool
+	openTimeout      time.Duration
 
 	gate                      chan struct{}
 	gateOnce                  sync.Once
@@ -148,7 +152,7 @@ type remoteResultError struct {
 func (e *remoteResultError) Error() string { return e.err.Error() }
 func (e *remoteResultError) Unwrap() error { return e.err }
 
-func newConfiguredRemote(path string, options *Options) (*remoteClient, bool, error) {
+func newConfiguredRemote(ctx context.Context, path string, options *Options) (*remoteClient, bool, error) {
 	remoteEndpoint.RLock()
 	enabled := remoteEndpoint.enabled
 	mode := remoteEndpoint.mode
@@ -200,33 +204,24 @@ func newConfiguredRemote(path string, options *Options) (*remoteClient, bool, er
 	if !filepath.IsAbs(socketPath) {
 		return nil, true, errors.New("Badger RPC socket must be an absolute path")
 	}
-	dialContext, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	remote, err := remoteDialAndAttestMode(dialContext, socketPath, options.EncryptionKey, clientSignature, serviceEnclaveID, mode)
+	openTimeout := options.RemoteOpenTimeout
+	if openTimeout < 0 {
+		return nil, true, errors.New("remote Badger open timeout must be nonnegative")
+	}
+	if openTimeout == 0 {
+		openTimeout = DefaultRemoteOpenTimeout
+	}
+	remote, err := remoteDialAndAttestMode(ctx, socketPath, options.EncryptionKey, clientSignature, serviceEnclaveID, mode, openTimeout)
 	return remote, true, err
 }
 
-func dialAndAttest(socketPath string, engineKey, clientSignature []byte, serviceEnclaveID string) (*remoteClient, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return dialAndAttestContext(ctx, socketPath, engineKey, clientSignature, serviceEnclaveID)
-}
-
-func dialAndAttestContext(ctx context.Context, socketPath string, engineKey, clientSignature []byte, serviceEnclaveID string) (*remoteClient, error) {
-	return dialAndAttestModeContext(ctx, socketPath, engineKey, clientSignature, serviceEnclaveID, "tee")
-}
-
-func dialAndAttestMode(socketPath string, engineKey, clientSignature []byte, serviceEnclaveID, mode string) (*remoteClient, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return dialAndAttestModeContext(ctx, socketPath, engineKey, clientSignature, serviceEnclaveID, mode)
-}
-
-func dialAndAttestModeContext(ctx context.Context, socketPath string, engineKey, clientSignature []byte, serviceEnclaveID, mode string) (*remoteClient, error) {
+func dialAndAttestModeContext(ctx context.Context, socketPath string, engineKey, clientSignature []byte, serviceEnclaveID, mode string, openTimeout time.Duration) (*remoteClient, error) {
+	handshakeContext, cancelHandshake := context.WithTimeout(ctx, remoteHandshakeTimeout)
+	defer cancelHandshake()
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
 	}
-	conn, err := grpc.DialContext(ctx, "passthrough:///badger-service",
+	conn, err := grpc.DialContext(handshakeContext, "passthrough:///badger-service",
 		grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(dialer), grpc.WithBlock(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
 	if err != nil {
@@ -253,7 +248,7 @@ func dialAndAttestModeContext(ctx context.Context, socketPath string, engineKey,
 	} else if mode != "native" {
 		return nil, errors.New("unsupported Badger RPC mode")
 	}
-	begin, err := attestationClient.Begin(ctx, &pb.BeginRequest{
+	begin, err := attestationClient.Begin(handshakeContext, &pb.BeginRequest{
 		ProtocolVersion: protocol.ProtocolVersion, StoreId: "ipfslite", ClientNonce: clientNonce,
 		ClientTargetReport: clientTargetReport, ClientEnclaveSignature: clientSignature,
 		Mode: mode,
@@ -317,14 +312,21 @@ func dialAndAttestModeContext(ctx context.Context, socketPath string, engineKey,
 	if err != nil {
 		return nil, err
 	}
-	finish, err := attestationClient.Finish(ctx, &pb.FinishRequest{
+	if err := handshakeContext.Err(); err != nil {
+		return nil, fmt.Errorf("prepare Badger Service provisioning: %w", err)
+	}
+	cancelHandshake()
+
+	openContext, cancelOpen := context.WithTimeout(ctx, openTimeout)
+	defer cancelOpen()
+	finish, err := attestationClient.Finish(openContext, &pb.FinishRequest{
 		HandshakeId: begin.GetHandshakeId(), StoreId: "ipfslite", ClientNonce: clientNonce,
 		ServerNonce: begin.GetServerNonce(), ClientEphemeralPublicKey: clientKey.PublicKey(),
 		ClientLocalReport: clientReport, ClientEnclaveSignature: clientSignature,
 		EncryptedProvisioningPayload: encryptedPayload, AeadNonce: nonce,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("finish Badger Service attestation: %w", err)
+		return nil, fmt.Errorf("finish Badger Service attestation and provision ipfslite (timeout %s): %w", openTimeout, err)
 	}
 	resultBytes, err := protocol.Open(aead, finish.GetAeadNonce(), finish.GetEncryptedResult(), []byte(finish.GetSessionId()))
 	if err != nil {
@@ -344,7 +346,7 @@ func dialAndAttestModeContext(ctx context.Context, socketPath string, engineKey,
 		conn: conn, client: pb.NewDatastoreClient(conn), sessionID: finish.GetSessionId(), aead: aead,
 		socketPath: socketPath, engineKey: append([]byte(nil), engineKey...),
 		clientSignature: append([]byte(nil), clientSignature...), serviceEnclaveID: serviceEnclaveID,
-		native: mode == "native",
+		native: mode == "native", openTimeout: openTimeout,
 	}, nil
 }
 
@@ -1170,15 +1172,23 @@ func (r *remoteClient) reattestLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	attestationContext, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	var replacement *remoteClient
-	var err error
-	if r.native {
-		replacement, err = dialAndAttestModeContext(attestationContext, r.socketPath, r.engineKey, nil, "", "native")
-	} else {
-		replacement, err = remoteDialAndAttest(attestationContext, r.socketPath, r.engineKey, r.clientSignature, r.serviceEnclaveID)
+	// A restarted service may need another cold open. The caller deadline
+	// still caps Finish, and dial/Begin retain their own handshake budget.
+	// Never let an unbounded background RPC hold the session gate for hours.
+	budget := r.openTimeout
+	if budget <= 0 {
+		budget = DefaultRemoteOpenTimeout
 	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remoteHandshakeTimeout)
+		defer cancel()
+	}
+	mode := "tee"
+	if r.native {
+		mode = "native"
+	}
+	replacement, err := remoteDialAndAttestMode(ctx, r.socketPath, r.engineKey, r.clientSignature, r.serviceEnclaveID, mode, budget)
 	if err != nil {
 		return err
 	}
