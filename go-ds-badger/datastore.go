@@ -47,8 +47,12 @@ type batch struct {
 	writeBatch        *badger.WriteBatch
 	mu                sync.Mutex
 	operations        []*pb.BatchOperation
+	operationBytes    int
 	operationID       string
 	operationSequence uint64
+	sessionID         string
+	admission         *batchAdmission
+	terminal          pb.CommitState
 	commitSent        bool
 	cancelSent        bool
 	closed            bool
@@ -692,7 +696,7 @@ func (b *batch) commitContext(ctx context.Context) error {
 	if b.writeBatch == nil {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.closed {
+		if b.closed || b.cancelSent {
 			return ErrClosed
 		}
 		if err := ctx.Err(); err != nil {
@@ -703,12 +707,12 @@ func (b *batch) commitContext(ctx context.Context) error {
 			return err
 		}
 		if b.commitSent {
-			err = b.ds.remote.resolveBatchStatus(ctx, b.operationID, b.operationSequence, digest, ErrRemoteBatchCommitUncertain, ErrRemoteBatchCommitUncertain)
+			err = b.ds.remote.resolveBatchStatus(ctx, b, digest, ErrRemoteBatchCommitUncertain, ErrRemoteBatchCommitUncertain)
 		} else {
 			b.commitSent = true
-			err = b.ds.remote.commitBatch(ctx, b.operationID, &b.operationSequence, b.operations, digest)
+			err = b.ds.remote.commitBatch(ctx, b, digest)
 		}
-		if !errors.Is(err, ErrRemoteBatchCommitUncertain) {
+		if !errors.Is(err, ErrRemoteBatchCommitUncertain) || errors.Is(err, errRemoteSessionReplaced) {
 			b.closed = true
 			runtime.SetFinalizer(b, nil)
 		}
@@ -745,16 +749,22 @@ func (b *batch) cancel() error {
 		if err != nil {
 			return err
 		}
-		if b.cancelSent {
-			err = b.ds.remote.resolveBatchStatus(context.Background(), b.operationID, b.operationSequence, digest, ErrRemoteBatchCancelUncertain, ErrRemoteBatchCancelUncertain)
+		if b.cancelSent || b.terminal != pb.CommitState_COMMIT_STATE_UNSPECIFIED {
+			b.cancelSent = true
+			ctx, cancel := context.WithTimeout(b.ds.remote.lifetimeContext(), remoteCleanupTimeout)
+			defer cancel()
+			err = b.ds.remote.resolveBatchStatus(ctx, b, digest, ErrRemoteBatchCancelUncertain, ErrRemoteBatchCancelUncertain)
 		} else {
 			b.cancelSent = true
-			err = b.ds.remote.cancelBatch(b.operationID, &b.operationSequence, digest)
+			err = b.ds.remote.cancelBatch(b, digest)
 		}
 		if errors.Is(err, ErrRemoteBatchCanceled) {
 			err = nil
+		} else if err == nil && b.terminal == pb.CommitState_COMMIT_STATE_COMMITTED {
+			// Cancellation cannot undo an already applied batch.
+			err = ErrClosed
 		}
-		if !errors.Is(err, ErrRemoteBatchCancelUncertain) {
+		if !errors.Is(err, ErrRemoteBatchCancelUncertain) || errors.Is(err, errRemoteSessionReplaced) {
 			b.closed = true
 			runtime.SetFinalizer(b, nil)
 		}
@@ -771,11 +781,20 @@ func (b *batch) appendRemote(operation *pb.BatchOperation) error {
 	if b.closed || b.commitSent || b.cancelSent {
 		return ErrClosed
 	}
-	operations := append(b.operations, operation)
-	if err := protocol.ValidateBatchOperations(operations); err != nil {
+	// Put/Delete own immutable copies. Validate only the new operation here;
+	// BatchPayloadDigest still validates the entire batch before it is sent.
+	if len(b.operations) >= protocol.MaxBatchOperations {
+		return protocol.ErrBatchTooManyOperations
+	}
+	if err := protocol.ValidateBatchOperations([]*pb.BatchOperation{operation}); err != nil {
 		return err
 	}
-	b.operations = operations
+	size := len(operation.Key) + len(operation.Value)
+	if size > protocol.MaxBatchBytes-b.operationBytes {
+		return protocol.ErrBatchTooLarge
+	}
+	b.operations = append(b.operations, operation)
+	b.operationBytes += size
 	return nil
 }
 

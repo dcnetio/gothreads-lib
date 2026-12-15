@@ -747,6 +747,9 @@ type transactionTestServer struct {
 	batchAcknowledgeCalls       int
 	batchOperationSequences     []uint64
 	failBatchCommitTransport    bool
+	dropBatchBeforeAdmission    bool
+	rejectBatchOnce             bool
+	failBatchApply              bool
 	failBatchCancelTransport    bool
 	failBatchStatusTransport    bool
 	failBatchAcknowledgeOnce    bool
@@ -976,6 +979,13 @@ func (s *transactionTestServer) MutationAcknowledge(_ context.Context, request *
 }
 
 func (s *transactionTestServer) BatchCommit(_ context.Context, request *pb.SecureRequest) (*pb.SecureReply, error) {
+	s.mu.Lock()
+	drop := s.dropBatchBeforeAdmission
+	s.dropBatchBeforeAdmission = false
+	s.mu.Unlock()
+	if drop {
+		return nil, status.Error(codes.DeadlineExceeded, "request lost before admission")
+	}
 	return s.batchUnary(request, "BatchCommit", func(plain []byte) (proto.Message, bool, error) {
 		input := new(pb.BatchCommitRequest)
 		if err := proto.Unmarshal(plain, input); err != nil {
@@ -989,6 +999,9 @@ func (s *transactionTestServer) BatchCommit(_ context.Context, request *pb.Secur
 		s.batchDigest = append([]byte(nil), input.GetPayloadDigest()...)
 		s.batchOperations = input.GetOperations()
 		s.batchState = pb.CommitState_COMMIT_STATE_COMMITTED
+		if s.failBatchApply {
+			s.batchState = pb.CommitState_COMMIT_STATE_FAILED
+		}
 		return &pb.BatchReply{State: s.batchState}, s.failBatchCommitTransport, nil
 	})
 }
@@ -1002,10 +1015,13 @@ func (s *transactionTestServer) BatchStatus(_ context.Context, request *pb.Secur
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.batchStatusCalls++
+		if s.failBatchStatusTransport {
+			return nil, true, nil
+		}
 		if input.GetOperationId() != s.batchOperationID || !bytes.Equal(input.GetPayloadDigest(), s.batchDigest) {
 			return &pb.BatchReply{State: pb.CommitState_COMMIT_STATE_UNKNOWN}, false, nil
 		}
-		return &pb.BatchReply{State: s.batchState}, s.failBatchStatusTransport, nil
+		return &pb.BatchReply{State: s.batchState}, false, nil
 	})
 	return reply, err
 }
@@ -1036,6 +1052,8 @@ func (s *transactionTestServer) BatchAcknowledge(_ context.Context, request *pb.
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.batchAcknowledgeCalls++
+		// Real service forgets acknowledged results even when the ACK reply is lost.
+		s.batchState = pb.CommitState_COMMIT_STATE_UNKNOWN
 		fail := s.failBatchAcknowledgeOnce
 		s.failBatchAcknowledgeOnce = false
 		return &pb.BatchReply{State: pb.CommitState_COMMIT_STATE_RETIRED}, fail, nil
@@ -1059,7 +1077,15 @@ func (s *transactionTestServer) batchUnary(request *pb.SecureRequest, method str
 	if err != nil {
 		return nil, err
 	}
-	resultBytes, err := proto.Marshal(&pb.OperationResult{ErrorCode: pb.ErrorCode_ERROR_CODE_OK, Payload: payload})
+	result := &pb.OperationResult{ErrorCode: pb.ErrorCode_ERROR_CODE_OK, Payload: payload}
+	s.mu.Lock()
+	if s.rejectBatchOnce && (method == "BatchCommit" || method == "BatchCancel") {
+		s.rejectBatchOnce = false
+		s.batchState = pb.CommitState_COMMIT_STATE_UNKNOWN
+		result = &pb.OperationResult{ErrorCode: pb.ErrorCode_ERROR_CODE_RESOURCE_EXHAUSTED, ErrorMessage: "batch terminal result limit reached"}
+	}
+	s.mu.Unlock()
+	resultBytes, err := proto.Marshal(result)
 	if err != nil {
 		return nil, err
 	}
@@ -1299,7 +1325,7 @@ func TestRemoteBatchLostAcknowledgeRetriesIdempotently(t *testing.T) {
 		t.Fatalf("commit with lost ACK = %v, want uncertainty", err)
 	}
 	if err := batch.Commit(context.Background()); err != nil {
-		t.Fatalf("status and ACK retry: %v", err)
+		t.Fatalf("ACK retry: %v", err)
 	}
 	server.mu.Lock()
 	commitCalls := server.batchCommitCalls
@@ -1307,7 +1333,7 @@ func TestRemoteBatchLostAcknowledgeRetriesIdempotently(t *testing.T) {
 	acknowledgeCalls := server.batchAcknowledgeCalls
 	sequences := append([]uint64(nil), server.batchOperationSequences...)
 	server.mu.Unlock()
-	if commitCalls != 1 || statusCalls != 1 || acknowledgeCalls != 2 {
+	if commitCalls != 1 || statusCalls != 0 || acknowledgeCalls != 2 {
 		t.Fatalf("commit calls = %d, status calls = %d, ACK calls = %d", commitCalls, statusCalls, acknowledgeCalls)
 	}
 	if len(sequences) != 1 || sequences[0] != 1 {
@@ -1351,11 +1377,12 @@ func TestRemoteBatchUnknownStatusRemainsUncertain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	remoteBatch.sessionID = datastore.remote.sessionID
 	remoteBatch.operationSequence = 1
 	server.batchOperationID = remoteBatch.operationID
 	server.batchDigest = append([]byte(nil), digest...)
 	server.batchState = pb.CommitState_COMMIT_STATE_UNKNOWN
-	if err := datastore.remote.resolveBatchStatus(context.Background(), remoteBatch.operationID, remoteBatch.operationSequence, digest, ErrRemoteBatchCommitUncertain, ErrRemoteBatchCommitUncertain); !errors.Is(err, ErrRemoteBatchCommitUncertain) {
+	if err := datastore.remote.resolveBatchStatus(context.Background(), remoteBatch, digest, ErrRemoteBatchCommitUncertain, ErrRemoteBatchCommitUncertain); !errors.Is(err, ErrRemoteBatchCommitUncertain) {
 		t.Fatalf("UNKNOWN status = %v, want commit uncertainty", err)
 	}
 	server.mu.Lock()

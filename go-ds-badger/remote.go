@@ -126,10 +126,18 @@ type remoteClient struct {
 	cancel                    context.CancelFunc
 	sequence                  atomic.Uint64
 	batchSequence             atomic.Uint64
+	pendingBatch              *batchAdmission
 	mutationSequence          atomic.Uint64
 	pendingMutation           *pendingMutation
 	pendingMutationsByRequest map[string]*pendingMutation
 	pendingMutationsByKey     map[string]*pendingMutation
+}
+
+// Only the last dispatched sequence can have uncertain admission. Keep
+// its identity, never the batch values. All access is under the RPC gate.
+type batchAdmission struct {
+	status *pb.BatchStatusRequest
+	absent bool
 }
 
 type pendingMutation struct {
@@ -693,28 +701,28 @@ func (r *remoteClient) discardTransaction(ctx context.Context, transactionID str
 	return err
 }
 
-func (r *remoteClient) commitBatch(ctx context.Context, operationID string, operationSequence *uint64, operations []*pb.BatchOperation, digest []byte) error {
-	payload, err := r.callBatchContext(ctx, "BatchCommit", operationSequence, func(sequence uint64) proto.Message {
-		return &pb.BatchCommitRequest{OperationId: operationID, OperationSequence: sequence, Operations: operations, PayloadDigest: digest}
+func (r *remoteClient) commitBatch(ctx context.Context, b *batch, digest []byte) error {
+	payload, err := r.callBatchContext(ctx, "BatchCommit", b, digest, func(sequence uint64) proto.Message {
+		return &pb.BatchCommitRequest{OperationId: b.operationID, OperationSequence: sequence, Operations: b.operations, PayloadDigest: digest}
 	})
 	if err == nil {
-		return r.ackBatchTerminal(ctx, operationID, *operationSequence, digest, payload, ErrRemoteBatchCommitUncertain)
+		return r.ackBatchTerminal(ctx, b, digest, payload, ErrRemoteBatchCommitUncertain)
 	}
 	var resultErr *remoteResultError
 	if errors.As(err, &resultErr) {
 		return resultErr.err
 	}
-	return r.resolveBatchStatus(ctx, operationID, *operationSequence, digest, err, ErrRemoteBatchCommitUncertain)
+	return r.resolveBatchStatus(ctx, b, digest, err, ErrRemoteBatchCommitUncertain)
 }
 
-func (r *remoteClient) cancelBatch(operationID string, operationSequence *uint64, digest []byte) error {
+func (r *remoteClient) cancelBatch(b *batch, digest []byte) error {
 	ctx, cancel := context.WithTimeout(r.lifetimeContext(), remoteCleanupTimeout)
 	defer cancel()
-	payload, err := r.callBatchContext(ctx, "BatchCancel", operationSequence, func(sequence uint64) proto.Message {
-		return &pb.BatchCancelRequest{OperationId: operationID, OperationSequence: sequence, PayloadDigest: digest}
+	payload, err := r.callBatchContext(ctx, "BatchCancel", b, digest, func(sequence uint64) proto.Message {
+		return &pb.BatchCancelRequest{OperationId: b.operationID, OperationSequence: sequence, PayloadDigest: digest}
 	})
 	if err == nil {
-		stateErr := r.ackBatchTerminal(ctx, operationID, *operationSequence, digest, payload, ErrRemoteBatchCancelUncertain)
+		stateErr := r.ackBatchTerminal(ctx, b, digest, payload, ErrRemoteBatchCancelUncertain)
 		if errors.Is(stateErr, ErrRemoteBatchCanceled) {
 			return nil
 		}
@@ -724,71 +732,81 @@ func (r *remoteClient) cancelBatch(operationID string, operationSequence *uint64
 	if errors.As(err, &resultErr) {
 		return resultErr.err
 	}
-	statusErr := r.resolveBatchStatus(ctx, operationID, *operationSequence, digest, err, ErrRemoteBatchCancelUncertain)
+	statusErr := r.resolveBatchStatus(ctx, b, digest, err, ErrRemoteBatchCancelUncertain)
 	if errors.Is(statusErr, ErrRemoteBatchCanceled) {
 		return nil
 	}
 	return statusErr
 }
 
-func (r *remoteClient) resolveBatchStatus(ctx context.Context, operationID string, operationSequence uint64, digest []byte, operationErr, uncertain error) error {
+func (r *remoteClient) resolveBatchStatus(ctx context.Context, b *batch, digest []byte, operationErr, uncertain error) error {
+	if b.operationSequence == 0 || errors.Is(operationErr, ErrClosed) {
+		// Never dispatched, or fenced off after a confirmed missing request.
+		return operationErr
+	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", uncertain, err)
 	}
 	if errors.Is(operationErr, errRemoteSessionReplaced) {
-		return fmt.Errorf("%w: service session was replaced", uncertain)
+		return fmt.Errorf("%w: %w", uncertain, errRemoteSessionReplaced)
 	}
-	payload, statusErr := r.callBatchContext(ctx, "BatchStatus", nil, func(_ uint64) proto.Message {
-		return &pb.BatchStatusRequest{OperationId: operationID, OperationSequence: operationSequence, PayloadDigest: digest}
+	// A lost ACK response can leave the service reporting UNKNOWN after
+	// retiring the receipt. The authenticated result is already known.
+	if b.terminal != pb.CommitState_COMMIT_STATE_UNSPECIFIED {
+		return r.ackKnownBatch(ctx, b, digest, uncertain)
+	}
+	payload, statusErr := r.callBatchContext(ctx, "BatchStatus", b, digest, func(sequence uint64) proto.Message {
+		return &pb.BatchStatusRequest{OperationId: b.operationID, OperationSequence: sequence, PayloadDigest: digest}
 	})
 	if statusErr != nil {
+		if errors.Is(statusErr, ErrClosed) {
+			return ErrClosed
+		}
 		var resultErr *remoteResultError
 		if errors.As(statusErr, &resultErr) {
 			return resultErr.err
 		}
-		return fmt.Errorf("%w: operation failed: %v; status lookup failed: %v", uncertain, operationErr, statusErr)
+		return fmt.Errorf("%w: operation failed: %v; status lookup failed: %w", uncertain, operationErr, statusErr)
 	}
-	return r.ackBatchTerminal(ctx, operationID, operationSequence, digest, payload, uncertain)
+	return r.ackBatchTerminal(ctx, b, digest, payload, uncertain)
 }
 
-func (r *remoteClient) ackBatchTerminal(ctx context.Context, operationID string, operationSequence uint64, digest, payload []byte, uncertain error) error {
-	state, stateErr := batchReplyState(payload, uncertain)
-	if stateErr != nil && state != pb.CommitState_COMMIT_STATE_FAILED {
-		return stateErr
-	}
-	if state == pb.CommitState_COMMIT_STATE_COMMITTED || state == pb.CommitState_COMMIT_STATE_FAILED || state == pb.CommitState_COMMIT_STATE_CANCELED || state == pb.CommitState_COMMIT_STATE_RETIRED {
-		ackPayload, err := r.callBatchContext(ctx, "BatchAcknowledge", nil, func(_ uint64) proto.Message {
-			return &pb.BatchAcknowledgeRequest{OperationId: operationID, OperationSequence: operationSequence, PayloadDigest: digest}
-		})
-		if err != nil {
-			return fmt.Errorf("%w: terminal ACK failed: %v", uncertain, err)
-		}
-		ackState, err := batchReplyState(ackPayload, uncertain)
-		if err != nil && ackState != pb.CommitState_COMMIT_STATE_RETIRED {
-			return err
-		}
-	}
-	return stateErr
-}
-
-func batchReplyState(payload []byte, uncertain error) (pb.CommitState, error) {
+func (r *remoteClient) ackBatchTerminal(ctx context.Context, b *batch, digest, payload []byte, uncertain error) error {
 	result := new(pb.BatchReply)
 	if err := proto.Unmarshal(payload, result); err != nil {
-		return pb.CommitState_COMMIT_STATE_UNSPECIFIED, err
+		return fmt.Errorf("%w: invalid batch reply: %w", uncertain, err)
 	}
-	switch result.GetState() {
-	case pb.CommitState_COMMIT_STATE_COMMITTED:
-		return result.GetState(), nil
-	case pb.CommitState_COMMIT_STATE_CANCELED:
-		return result.GetState(), ErrRemoteBatchCanceled
-	case pb.CommitState_COMMIT_STATE_FAILED:
-		return result.GetState(), errors.New("remote batch failed")
-	case pb.CommitState_COMMIT_STATE_RETIRED:
-		return result.GetState(), nil
-	case pb.CommitState_COMMIT_STATE_UNKNOWN, pb.CommitState_COMMIT_STATE_PENDING:
-		return result.GetState(), uncertain
+	switch result.State {
+	case pb.CommitState_COMMIT_STATE_COMMITTED, pb.CommitState_COMMIT_STATE_FAILED, pb.CommitState_COMMIT_STATE_CANCELED:
+		b.terminal = result.State
+		return r.ackKnownBatch(ctx, b, digest, uncertain)
 	default:
-		return result.GetState(), errors.New("remote batch failed")
+		return uncertain
+	}
+}
+
+// All terminal receipts, including cancellations, count against the
+// service session limit until acknowledged. Only the ACK is replayed.
+func (r *remoteClient) ackKnownBatch(ctx context.Context, b *batch, digest []byte, uncertain error) error {
+	payload, err := r.callBatchContext(ctx, "BatchAcknowledge", b, digest, func(sequence uint64) proto.Message {
+		return &pb.BatchAcknowledgeRequest{OperationId: b.operationID, OperationSequence: sequence, PayloadDigest: digest}
+	})
+	if err != nil {
+		return fmt.Errorf("%w: terminal ACK failed: %w", uncertain, err)
+	}
+	ack := new(pb.BatchReply)
+	if err := proto.Unmarshal(payload, ack); err != nil || ack.State != pb.CommitState_COMMIT_STATE_RETIRED {
+		return fmt.Errorf("%w: invalid batch acknowledgement", uncertain)
+	}
+	switch b.terminal {
+	case pb.CommitState_COMMIT_STATE_COMMITTED:
+		return nil
+	case pb.CommitState_COMMIT_STATE_CANCELED:
+		return ErrRemoteBatchCanceled
+	case pb.CommitState_COMMIT_STATE_FAILED:
+		return errors.New("remote batch failed")
+	default:
+		return uncertain
 	}
 }
 
@@ -1027,21 +1045,84 @@ func (r *remoteClient) callContext(ctx context.Context, method string, message p
 	return payload, err
 }
 
-func (r *remoteClient) callBatchContext(ctx context.Context, method string, operationSequence *uint64, build func(uint64) proto.Message) ([]byte, error) {
+func (r *remoteClient) resolveAdmissionLocked(payload []byte) error {
+	reply := new(pb.BatchReply)
+	if err := proto.Unmarshal(payload, reply); err != nil {
+		return err
+	}
+	switch reply.State {
+	case pb.CommitState_COMMIT_STATE_UNKNOWN:
+		// Before any ACK, UNKNOWN on the same live session means the
+		// operation never arrived. The server serializes secure requests
+		// and rejects a late arrival behind this newer status request.
+		r.pendingBatch.absent = true
+		r.batchSequence.Store(r.pendingBatch.status.OperationSequence - 1)
+	case pb.CommitState_COMMIT_STATE_PENDING, pb.CommitState_COMMIT_STATE_COMMITTED,
+		pb.CommitState_COMMIT_STATE_CANCELED, pb.CommitState_COMMIT_STATE_FAILED:
+		// The server consumed this sequence, even if the write failed.
+	default:
+		return errors.New("invalid batch admission status")
+	}
+	r.pendingBatch = nil
+	return nil
+}
+
+func (r *remoteClient) callBatchContext(ctx context.Context, method string, b *batch, digest []byte, build func(uint64) proto.Message) ([]byte, error) {
 	rpcContext, cancel := r.withLifetime(ctx)
 	defer cancel()
 	if err := r.acquire(rpcContext); err != nil {
 		return nil, err
 	}
 	defer r.release()
-	sequence := uint64(0)
-	if operationSequence != nil {
-		if *operationSequence == 0 {
-			*operationSequence = r.batchSequence.Add(1)
-		}
-		sequence = *operationSequence
+	if err := rpcContext.Err(); err != nil {
+		return nil, err
 	}
-	return r.callContextLocked(rpcContext, method, build(sequence))
+	// Sequence numbers restart at one after re-attestation. Bind every
+	// status, ACK and cancellation to the original session under the RPC gate.
+	first := b.operationSequence == 0
+	if first {
+		if pending := r.pendingBatch; pending != nil {
+			payload, err := r.callContextLocked(rpcContext, "BatchStatus", pending.status)
+			if err != nil {
+				return nil, fmt.Errorf("check preceding batch admission: %w", err)
+			}
+			if err := r.resolveAdmissionLocked(payload); err != nil {
+				return nil, err
+			}
+		}
+		b.operationSequence = r.batchSequence.Add(1)
+		b.sessionID = r.sessionID
+	} else if b.sessionID != r.sessionID {
+		return nil, errRemoteSessionReplaced
+	} else if b.admission != nil && b.admission.absent {
+		return nil, ErrClosed
+	}
+	message := build(b.operationSequence)
+	payload, err := r.callContextLocked(rpcContext, method, message)
+	if err == nil && r.pendingBatch != nil && b.admission == r.pendingBatch {
+		// Resolve before releasing the gate, particularly before the ACK
+		// makes a successfully applied batch invisible to BatchStatus.
+		if err := r.resolveAdmissionLocked(payload); err != nil {
+			return nil, err
+		}
+	}
+	// The service requires contiguous sequences. A first request rejected
+	// before admission returns an authenticated operation error. Once
+	// admitted, even write failures return a BatchReply with a terminal
+	// state. Never reuse a sequence on transport failure or after reattestation.
+	var rejected *remoteResultError
+	if first && err != nil && b.sessionID == r.sessionID {
+		if errors.As(err, &rejected) && len(rejected.payload) == 0 {
+			r.batchSequence.Store(b.operationSequence - 1)
+		} else {
+			b.admission = &batchAdmission{status: &pb.BatchStatusRequest{
+				OperationId: b.operationID, OperationSequence: b.operationSequence,
+				PayloadDigest: digest,
+			}}
+			r.pendingBatch = b.admission
+		}
+	}
+	return payload, err
 }
 
 func (r *remoteClient) callContextLocked(rpcContext context.Context, method string, message proto.Message) ([]byte, error) {
@@ -1199,6 +1280,7 @@ func (r *remoteClient) reattestLocked(ctx context.Context) error {
 	r.aead = replacement.aead
 	r.sequence.Store(0)
 	r.batchSequence.Store(0)
+	r.pendingBatch = nil
 	r.mutationSequence.Store(0)
 	zeroRemote(replacement.engineKey)
 	if oldConn != nil {
