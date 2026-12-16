@@ -6,7 +6,7 @@ toolchain go1.24.10
 
 require (
 	github.com/alecthomas/jsonschema v0.0.0-20191017121752-4bb6e3fae4f2
-	github.com/dcnetio/badger-rpc-protocol v0.0.0
+	github.com/dcnetio/badger-rpc-protocol v0.1.0
 	github.com/dcnetio/ipfs-lite v1.1.21
 	github.com/dgtony/collections v0.1.6
 	github.com/dop251/goja v0.0.0-20221118162653-d4bf6fde1b86
@@ -49,8 +49,6 @@ require (
 	google.golang.org/grpc v1.71.0
 	google.golang.org/protobuf v1.36.6
 )
-
-replace github.com/dcnetio/badger-rpc-protocol => ../../../codeup/badger-rpc-protocol
 
 require (
 	github.com/Jorropo/jsync v1.0.1 // indirect

@@ -52,6 +52,8 @@ github.com/davidlazar/go-crypto v0.0.0-20200604182044-b73af7476f6c h1:pFUpOrbxDR
 github.com/davidlazar/go-crypto v0.0.0-20200604182044-b73af7476f6c/go.mod h1:6UhI8N9EjYm1c2odKpFpAYeR8dsBeM7PtzQhRgxRr9U=
 github.com/dcnetio/badger v1.0.2 h1:7gXThA6Sebb5SdkFtSu7/pORtNjSHImRR2QoRAkDgWc=
 github.com/dcnetio/badger v1.0.2/go.mod h1:WfSdckkl32IQ1Sd2aKbCjokC07L/ZpOgOgVKfndiZ9s=
+github.com/dcnetio/badger-rpc-protocol v0.1.0 h1:1VmgXuHXbARktaxzpn1EErgCZcMe2PN6agDQvqEWR8k=
+github.com/dcnetio/badger-rpc-protocol v0.1.0/go.mod h1:BbCNF5UGS7vnnJroDvJ3JzvoL8bnDg+wJWJx9gu8Xic=
 github.com/dcnetio/ipfs-lite v1.1.21 h1:FywXhQIBX4iB/EU82jtzPtNrgd0HZkJyQpX/eLnO/60=
 github.com/dcnetio/ipfs-lite v1.1.21/go.mod h1:JYhcIWoXqH+z+mFOm00fhqZRUAZNiVD+wUjw6BBqOp0=
 github.com/decred/dcrd/crypto/blake256 v1.1.0 h1:zPMNGQCm0g4QTY27fOCorQW7EryeQ/U0x++OzVrdms8=
