@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
 )
 
@@ -252,6 +253,7 @@ func (s *server) getRecordsFromPeer(
 	recs := make(map[peer.ID]peerRecords)
 	cctx, cancel := context.WithTimeout(ctx, PullTimeout*5)
 	defer cancel()
+	cctx = metadata.AppendToOutgoingContext(cctx, offsetHeadsHeader, "full")
 	var reply *pb.GetRecordsReply
 	for retry := 0; ; retry++ {
 		reply, err = client.GetRecords(cctx, req)
@@ -269,16 +271,13 @@ func (s *server) getRecordsFromPeer(
 		return recs, err
 	}
 
+	if err := s.net.verifyOffsetHeads(cctx, req, reply); err != nil {
+		return nil, err
+	}
 	for _, l := range reply.Logs {
-		if l == nil || l.LogID == nil || l.LogID.ID == "" {
-			return nil, errors.New("missing log identity in record page")
-		}
 		var logID = l.LogID.ID
 		if _, active := targets[logID]; targets != nil && !active {
 			continue
-		}
-		if _, exists := recs[logID]; exists {
-			return nil, errors.New("duplicate log in record page")
 		}
 		if len(l.Records) == 0 {
 			continue
@@ -296,7 +295,7 @@ func (s *server) getRecordsFromPeer(
 		}
 
 		if pk == nil {
-			if l.Log == nil || l.Log.PubKey == nil {
+			if l.Log == nil || l.Log.PubKey == nil || l.Log.PubKey.PubKey == nil || !logID.MatchesPublicKey(l.Log.PubKey.PubKey) {
 				return nil, errors.New("cannot verify records without a public key")
 			}
 			if err := s.net.store.AddPubKey(tid, logID, l.Log.PubKey); err != nil {
@@ -406,49 +405,59 @@ func (s *server) pushRecordToPeer(
 	tid thread.ID,
 	lid peer.ID,
 ) error {
-	client, err := s.dial(pid)
+	ctx, end, err := s.net.begin(s.net.ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
+	client, err := s.dialContext(ctx, pid)
 	if err != nil {
 		return fmt.Errorf("dial failed: %w", err)
 	}
-	rctx, cancel := context.WithTimeout(context.Background(), PushTimeout)
+	return s.pushWithRecovery(ctx, client, req, tid, lid)
+}
+
+const pushHistoryRequired = "record history transfer required"
+
+func (s *server) pushWithRecovery(parent context.Context, client pb.ServiceClient, req *pb.PushRecordRequest, tid thread.ID, lid peer.ID) error {
+	ctx, cancel := context.WithTimeout(parent, PushTimeout)
 	defer cancel()
-	_, err = client.PushRecord(rctx, req)
+	_, err := client.PushRecord(ctx, req)
 	if err == nil {
 		return nil
 	}
-
-	switch status.Convert(err).Code() {
-	case codes.Unavailable:
-		log.Debugf("%s unavailable, skip pushing the record", pid)
-		return nil
-
-	case codes.NotFound:
-		// send the missing log
-		lctx, cancel := context.WithTimeout(s.net.ctx, PushTimeout)
-		defer cancel()
-		lg, err := s.net.store.GetLog(tid, lid)
-		if err != nil {
-			return fmt.Errorf("getting log information: %w", err)
-		}
-		body := &pb.PushLogRequest_Body{
-			ThreadID: &pb.ProtoThreadID{ID: tid},
-			Log:      logToProto(lg),
-		}
-		lreq := &pb.PushLogRequest{
-			Body: body,
-		}
-		if _, err = client.PushLog(lctx, lreq); err != nil {
-			return fmt.Errorf("pushing missing log: %w", err)
-		}
-		return nil
-
-	default:
+	st := grpcstatus.Convert(err)
+	if st.Code() != codes.NotFound && !(st.Code() == codes.FailedPrecondition && st.Message() == pushHistoryRequired) {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A native SDK serves GetRecords over libp2p. PushLog schedules a
+	// reverse pull on dcnode for existing logs too. It never confirms a CID.
+	lg, err := s.net.store.GetLog(tid, lid)
+	if err != nil {
+		return fmt.Errorf("getting log information: %w", err)
+	}
+	_, err = client.PushLog(ctx, &pb.PushLogRequest{Body: &pb.PushLogRequest_Body{
+		ThreadID: req.Body.ThreadID, Log: logToProto(lg),
+	}})
+	if err != nil {
+		return fmt.Errorf("requesting record backfill: %w", err)
+	}
+	// The pull may still be running. Require an explicit acknowledgement
+	// of the original request and leave further work to periodic exchange.
+	_, err = client.PushRecord(ctx, req)
+	return err
 }
 
 // exchangeEdges of specified threads with a peer.
 func (s *server) exchangeEdges(ctx context.Context, pid peer.ID, tids []thread.ID) error {
+	ctx, end, err := s.net.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
 	log.Debugf("exchanging edges of %d threads with %s...", len(tids), pid)
 	var body = &pb.ExchangeEdgesRequest_Body{}
 
@@ -475,7 +484,7 @@ func (s *server) exchangeEdges(ctx context.Context, pid peer.ID, tids []thread.I
 	}
 
 	// send request
-	client, err := s.dial(pid)
+	client, err := s.dialContext(ctx, pid)
 	if err != nil {
 		return fmt.Errorf("dial %s failed: %w", pid, err)
 	}

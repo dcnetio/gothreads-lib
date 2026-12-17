@@ -61,6 +61,10 @@ func (d *dispatcher) Register(reducer Reducer) {
 // 1. Save all txn events with transaction guarantees.
 // 2. Notify all reducers about the known events.
 func (d *dispatcher) Dispatch(events []core.Event) error {
+	return d.dispatch(events, nil)
+}
+
+func (d *dispatcher) dispatch(events []core.Event, marker []byte) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
@@ -93,6 +97,9 @@ func (d *dispatcher) Dispatch(events []core.Event) error {
 		reducer := reducer
 		// Launch each reducer in a separate goroutine
 		g.Go(func() error {
+			if db, ok := reducer.(*DB); ok && marker != nil {
+				return db.reduce(events, marker)
+			}
 			return reducer.Reduce(events)
 		})
 	}

@@ -427,10 +427,10 @@ func (m *Manager) GetDB(ctx context.Context, id thread.ID, opts ...ManagedOption
 	}
 	log.Debugf("manager: got thread %s from net", id)
 
-	m.lk.RLock()
-	defer m.lk.RUnlock()
 	log.Debugf("manager: getting db %s from map", id)
+	m.lk.RLock()
 	db, ok := m.dbs[id]
+	m.lk.RUnlock()
 	if !ok {
 		return nil, ErrDBNotFound
 	}
@@ -574,6 +574,9 @@ func (m *Manager) ExportDBToFile(ctx context.Context, id thread.ID, path string,
 	}
 	db.txnlock.RLock()
 	defer db.txnlock.RUnlock()
+	if db.localPending.Load() {
+		return thread.Info{}, ErrLocalCommitPending
+	}
 	if pending, err := db.datastore.Has(ctx, snapshotPendingKey); err != nil {
 		return thread.Info{}, err
 	} else if pending {
@@ -859,6 +862,9 @@ func (database *DB) importRows(ctx context.Context, reader *bufio.Reader, readKe
 	defer database.txnlock.Unlock()
 	if database.closed {
 		return ErrDBClosed
+	}
+	if database.localPending.Load() {
+		return ErrLocalCommitPending
 	}
 	txn, err := database.datastore.NewTransactionExtended(ctx, false)
 	if err != nil {

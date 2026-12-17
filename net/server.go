@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	grpcpeer "google.golang.org/grpc/peer"
 )
 
@@ -152,6 +153,8 @@ func (s *server) GetRecords(ctx context.Context, req *pb.GetRecordsRequest) (*pb
 	log.Debugf("received get records request from %s", pid)
 
 	var pbrecs = &pb.GetRecordsReply{}
+	opts := metadata.ValueFromIncomingContext(ctx, offsetHeadsHeader)
+	allowHeads := len(opts) == 1 && (opts[0] == "full" || opts[0] == "probe")
 	if err := s.checkServiceKey(req.Body.ThreadID.ID, req.Body.ServiceKey); err != nil {
 		return pbrecs, err
 	}
@@ -211,6 +214,19 @@ func (s *server) GetRecords(ctx context.Context, req *pb.GetRecordsRequest) (*pb
 			}
 			recs, err := s.net.readRecordPage(work, info.ID, lg.ID, offset, limit, &counter)
 			<-s.net.readers
+			if err == ErrRecordOffset && allowHeads && offset.Defined() {
+				// A completed lookup may return a head hint to upgraded peers.
+				// Never advertise a concurrently replaced log as the failed snapshot.
+				head, readErr := s.net.currentHead(info.ID, lg.ID)
+				if readErr != nil || !head.ID.Equals(lg.Head.ID) {
+					return err
+				}
+				hint := &pb.Log{ID: &pb.ProtoPeerID{ID: lg.ID}, Head: &pb.ProtoCid{Cid: head.ID}, Counter: head.Counter}
+				mx.Lock()
+				pbrecs.Logs = append(pbrecs.Logs, &pb.GetRecordsReply_LogEntry{LogID: hint.ID, Log: hint})
+				mx.Unlock()
+				return nil
+			}
 			if err != nil || len(recs) == 0 {
 				return err
 			}

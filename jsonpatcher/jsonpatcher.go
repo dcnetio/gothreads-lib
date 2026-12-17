@@ -112,6 +112,12 @@ func (jp *jsonPatcher) Reduce(
 	baseKey ds.Key,
 	indexFunc core.IndexFunc,
 ) ([]core.ReduceAction, error) {
+	return jp.ReduceWithMarker(events, store, baseKey, indexFunc, ds.Key{}, nil)
+}
+
+// ReduceWithMarker stores a local recovery marker atomically with the
+// document, revision and index updates, including when events are idempotent.
+func (jp *jsonPatcher) ReduceWithMarker(events []core.Event, store ds.TxnDatastore, baseKey ds.Key, indexFunc core.IndexFunc, markerKey ds.Key, marker []byte) ([]core.ReduceAction, error) {
 	txn, err := store.NewTransaction(context.Background(), false)
 	if err != nil {
 		return nil, err
@@ -222,6 +228,11 @@ func (jp *jsonPatcher) Reduce(
 			return nil, err
 		}
 		if err := txn.Put(context.Background(), RevisionKey(key), []byte{1}); err != nil {
+			return nil, err
+		}
+	}
+	if marker != nil {
+		if err := txn.Put(context.Background(), markerKey, marker); err != nil {
 			return nil, err
 		}
 	}

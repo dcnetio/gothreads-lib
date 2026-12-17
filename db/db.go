@@ -90,6 +90,7 @@ type DB struct {
 	collections     map[string]*Collection
 	closed          bool
 	snapshotPending atomic.Bool
+	localPending    atomic.Bool
 
 	localEventsBus      *app.LocalEventsBus
 	stateChangedNotifee *stateChangedNotifee
@@ -222,11 +223,26 @@ func newDB(s kt.TxnDatastoreExtended, n app.Net, id thread.ID, opts *NewOptions)
 	}
 	d.dispatcher.Register(d)
 
+	needsRecovery, err := s.Has(context.Background(), localCommitKey)
+	if err != nil {
+		return nil, err
+	}
+	d.localPending.Store(needsRecovery)
+	if needsRecovery {
+		d.txnlock.Lock()
+		defer d.txnlock.Unlock()
+	}
 	connector, err := n.ConnectApp(d, id)
 	if err != nil {
 		return nil, err
 	}
 	d.connector = connector
+	if needsRecovery && !pending {
+		if err := d.recoverLocalLocked(); err != nil {
+			// Keep other databases available. This thread stays gated.
+			log.Errorf("recovering local record for %s: %v", id, err)
+		}
+	}
 
 	for _, cc := range opts.Collections {
 		if d.GetCollection(cc.Name) != nil {
@@ -567,8 +583,18 @@ func (d *DB) Close() error {
 }
 
 func (d *DB) Reduce(events []core.Event) error {
+	return d.reduce(events, nil)
+}
+
+func (d *DB) reduce(events []core.Event, marker []byte) error {
 	log.Debugf("reducing events in %s", d.name)
-	codecActions, err := d.eventcodec.Reduce(events, d.datastore, baseKey, defaultIndexFunc(d))
+	var codecActions []core.ReduceAction
+	var err error
+	if marker != nil {
+		codecActions, err = d.eventcodec.(journalCodec).ReduceWithMarker(events, d.datastore, baseKey, defaultIndexFunc(d), localCommitKey, marker)
+	} else {
+		codecActions, err = d.eventcodec.Reduce(events, d.datastore, baseKey, defaultIndexFunc(d))
+	}
 	if err != nil {
 		return err
 	}
@@ -690,6 +716,13 @@ func (d *DB) CheckSyncReady() error {
 	if d.snapshotPending.Load() {
 		return ErrSnapshotPending
 	}
+	if d.localPending.Load() {
+		if !d.txnlock.TryLock() {
+			return ErrLocalCommitPending
+		}
+		defer d.txnlock.Unlock()
+		return d.recoverLocalLocked()
+	}
 	return nil
 }
 
@@ -730,6 +763,9 @@ func (d *DB) HandleNetRecordWithCommit(ctx context.Context, rec net.ThreadRecord
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if d.localPending.Load() {
+		return ErrLocalCommitPending
 	}
 	return commit(func() error { return d.dispatcher.Dispatch(events) })
 }
@@ -786,6 +822,9 @@ func (d *DB) readTxn(c *Collection, f func(txn *Txn) error, opts ...TxnOption) e
 	log.Debugf("starting read txn in %s", d.name)
 	d.txnlock.RLock()
 	defer d.txnlock.RUnlock()
+	if d.localPending.Load() {
+		return ErrLocalCommitPending
+	}
 
 	args := &TxnOptions{}
 	for _, opt := range opts {
@@ -811,6 +850,9 @@ func (d *DB) writeTxn(c *Collection, f func(txn *Txn) error, opts ...TxnOption) 
 		return ErrDBClosed
 	}
 
+	if d.localPending.Load() {
+		return ErrLocalCommitPending
+	}
 	args := &TxnOptions{}
 	for _, opt := range opts {
 		opt(args)

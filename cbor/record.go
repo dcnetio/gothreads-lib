@@ -145,8 +145,8 @@ func RecordToProto(ctx context.Context, dag format.DAGService, rec net.Record) (
 
 // RecordFromProto returns a node from a serialized version that contains link data.
 func RecordFromProto(rec *pb.Log_Record, key crypto.DecryptionKey) (net.Record, error) {
-	if key == nil {
-		return nil, fmt.Errorf("decryption key is required")
+	if key == nil || rec == nil {
+		return nil, fmt.Errorf("record and decryption key are required")
 	}
 
 	rnode, err := cbornode.Decode(rec.RecordNode, mh.SHA2_256, -1)
@@ -178,6 +178,11 @@ func RecordFromProto(rec *pb.Log_Record, key crypto.DecryptionKey) (net.Record, 
 	eobj := new(event)
 	if err = cbornode.DecodeInto(enode.RawData(), eobj); err != nil {
 		return nil, err
+	}
+	// Verify the attached blocks before caching them. Record signatures
+	// alone do not authenticate unrelated blocks packed into the same RPC.
+	if !robj.Block.Equals(enode.Cid()) || !eobj.Header.Equals(hnode.Cid()) || !eobj.Body.Equals(body.Cid()) {
+		return nil, fmt.Errorf("record event, header or body CID mismatch")
 	}
 	event := &Event{
 		Node: enode,

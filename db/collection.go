@@ -647,6 +647,15 @@ func (t *Txn) Commit() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), createNetRecordTimeout)
 	defer cancel()
+	d := t.collection.db
+	if journal, ok := d.connector.Net.(journalNetwork); ok && journal.LocalJournalEnabled() {
+		if _, supported := d.eventcodec.(journalCodec); supported {
+			if err := d.commitLocal(ctx, journal, node, t.token, events); err != nil {
+				return err
+			}
+			return d.notifyTxnEvents(node, t.token)
+		}
+	}
 	applied := false
 	apply := func() error {
 		if applied {

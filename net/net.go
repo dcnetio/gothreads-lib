@@ -118,6 +118,7 @@ type net struct {
 	queueGetLogs    queue.CallQueue
 	queueGetRecords queue.CallQueue
 	threadExternal  core.ThreadExternal
+	uploads         *uploadQueue
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -125,6 +126,8 @@ type net struct {
 
 // Config is used to specify thread instance options.
 type Config struct {
+	// RetryLocalWrites reconciles locally signed logs with the configured storage peers.
+	RetryLocalWrites          bool
 	NetPullingLimit           uint
 	NetPullingStartAfter      time.Duration
 	NetPullingInitialInterval time.Duration
@@ -175,6 +178,9 @@ func NewNetwork(
 		return nil, err
 	}
 
+	if conf.RetryLocalWrites && threadExtern == nil {
+		return nil, errors.New("retrying local writes requires a storage peer provider")
+	}
 	conf.NetPullingLimit = min(conf.NetPullingLimit, maxPullPage)
 	ctx, cancel := context.WithCancel(ctx)
 	n := &net{
@@ -221,6 +227,9 @@ func NewNetwork(
 			log.Fatalf("serve error: %v", err)
 		}
 	}()
+	if conf.RetryLocalWrites {
+		n.startUploads()
+	}
 	return n, nil
 }
 
@@ -966,6 +975,19 @@ func (n *net) CreateRecord(
 	body format.Node,
 	opts ...core.ThreadOption,
 ) (tr core.ThreadRecord, err error) {
+	return n.createRecord(ctx, id, body, nil, opts...)
+}
+
+// CreateJournaledRecord is an optional SDK extension. Keep the shared
+// ThreadOptions and the ordinary CreateRecord API unchanged for other clients.
+func (n *net) CreateJournaledRecord(ctx context.Context, id thread.ID, body format.Node, apply func(core.ThreadRecord) error, opts ...core.ThreadOption) (core.ThreadRecord, error) {
+	if !n.LocalJournalEnabled() || apply == nil {
+		return nil, errors.New("local journal callback unavailable")
+	}
+	return n.createRecord(ctx, id, body, apply, opts...)
+}
+
+func (n *net) createRecord(ctx context.Context, id thread.ID, body format.Node, apply func(core.ThreadRecord) error, opts ...core.ThreadOption) (tr core.ThreadRecord, err error) {
 	args := &core.ThreadOptions{}
 	for _, opt := range opts {
 		opt(args)
@@ -1020,13 +1042,19 @@ func (n *net) CreateRecord(
 			ID:      tr.Value().Cid(),
 			Counter: lg.Head.Counter + 1,
 		}
-		if args.ApplyRecord != nil {
+		if apply != nil {
+			if err = apply(tr); err != nil {
+				return nil, err
+			}
+		} else if args.ApplyRecord != nil {
 			if err = args.ApplyRecord(); err != nil {
 				return nil, err
 			}
 		}
 		err = lstore.CompareAndSwapHead(n.store, id, lg.ID, lg.Head, head)
-		if errors.Is(err, lstore.ErrHeadConflict) {
+		// Once an application has persisted the signed CID, recovery must
+		// finish precisely that record, never re-sign it on a different parent.
+		if errors.Is(err, lstore.ErrHeadConflict) && apply == nil {
 			continue
 		}
 		if err != nil {
@@ -1040,12 +1068,20 @@ func (n *net) CreateRecord(
 
 	//设置loginfo关键记录(counter为10000的倍数的记录）point
 	n.cacheCommittedRecord(id, lg.ID, r, lg.Head.Counter+1)
+	if n.uploads != nil {
+		// The durable head is the pending work. A failed subscriber notification
+		// must not prevent this log from reaching storage.
+		n.uploads.mark(uploadKey{id, lg.ID})
+	}
 	log.Debugf("created record %s (thread=%s, log=%s)", tr.Value().Cid(), id, lg.ID)
 	if err = n.bus.SendWithTimeout(tr, notifyTimeout); err != nil {
 		return
 	}
 	locked = false
 	ts.Release()
+	if n.uploads != nil {
+		return tr, nil
+	}
 	if err = n.server.pushRecord(ctx, id, lg.ID, tr.Value(), lg.Head.Counter+1); err != nil {
 		return
 	}
@@ -2096,6 +2132,11 @@ func (n *net) GetThreadLogPoint(tid thread.ID, lid peer.ID, counter int64) (rcid
 
 // Exchange thread records with  peers that have the thread.
 func (n *net) Exchange(ctx context.Context, tid thread.ID) error {
+	ctx, end, err := n.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
 	// Get thread info.
 	info, err := n.store.GetThread(tid)
 	if err != nil {
@@ -2113,6 +2154,9 @@ func (n *net) Exchange(ctx context.Context, tid thread.ID) error {
 	// Get addresses from external object
 	if n.threadExternal != nil {
 		resPeers, err := n.threadExternal.GetPeers(ctx, tid)
+		if n.uploads != nil && err != nil {
+			return err
+		}
 		if err == nil && len(resPeers) > 0 {
 			peers = resPeers
 		}
@@ -2120,7 +2164,9 @@ func (n *net) Exchange(ctx context.Context, tid thread.ID) error {
 	// Exchange with each peer.
 	for _, pid := range peers {
 		go func(pId peer.ID) {
-			n.server.exchangeEdges(n.ctx, pId, []thread.ID{tid})
+			if err := n.server.exchangeEdges(n.ctx, pId, []thread.ID{tid}); err != nil && n.ctx.Err() == nil {
+				log.Debugf("exchanging thread %s with %s: %v", tid, pId, err)
+			}
 		}(pid)
 	}
 	return nil
